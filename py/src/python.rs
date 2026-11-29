@@ -20,7 +20,7 @@ use std::thread;
 use std::thread::JoinHandle;
 use tokio::{task, time};
 
-pyo3::create_exception!(_native, KernelError, PyRuntimeError);
+pyo3::create_exception!(_native, KernelError, PyRuntimeError, "Raised when kernel transport, protocol, or worker execution fails.");
 
 pub(crate) fn py_error(error: Error) -> PyErr {
     use std::error::Error as _;

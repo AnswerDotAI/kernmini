@@ -1,6 +1,6 @@
 import asyncio, contextvars, inspect
 from contextlib import contextmanager, nullcontext
-from .concur import _subshell, sidecar, subshell
+from ._concur import _subshell, sidecar, subshell
 
 _current = contextvars.ContextVar("kernmini.execution", default=None)
 _kernel = None

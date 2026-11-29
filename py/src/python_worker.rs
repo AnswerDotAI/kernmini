@@ -13,6 +13,7 @@ struct PyThreadWorker { worker: ThreadWorker<PythonState> }
 
 #[pymethods]
 impl PyThreadWorker {
+    /// Start a dedicated OS thread, initialize state with `factory()`, and return a `ThreadWorker`.
     #[staticmethod]
     #[pyo3(signature = (factory, *, name="kernmini-interpreter", stack_size=None))]
     fn start<'py>(py: Python<'py>, factory: Py<PyAny>, name: &str, stack_size: Option<usize>) -> PyResult<Bound<'py, PyAny>> {

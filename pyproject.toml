@@ -42,6 +42,9 @@ Repository = "https://github.com/AnswerDotAI/kernmini"
 Issues = "https://github.com/AnswerDotAI/kernmini/issues"
 
 Documentation = "https://AnswerDotAI.github.io/kernmini/"
+
+[project.entry-points.nbdev]
+kernmini = "kernmini._modidx:d"
 [tool.maturin]
 manifest-path = "py/Cargo.toml"
 python-source = "."
