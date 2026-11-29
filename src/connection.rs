@@ -1,10 +1,10 @@
 use crate::{Error, ErrorKind, Result};
 use serde::{Deserialize, Serialize};
+use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::env;
 use uuid::Uuid;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -23,17 +23,14 @@ impl ConnectionInfo {
     /// Allocate 5 distinct ephemeral TCP ports on loopback with a fresh HMAC key.
     pub fn allocate_local() -> Result<Self> {
         let listeners = [
-            TcpListener::bind("127.0.0.1:0")?, TcpListener::bind("127.0.0.1:0")?, TcpListener::bind("127.0.0.1:0")?,
-            TcpListener::bind("127.0.0.1:0")?, TcpListener::bind("127.0.0.1:0")?,
+            TcpListener::bind("127.0.0.1:0")?, TcpListener::bind("127.0.0.1:0")?, TcpListener::bind("127.0.0.1:0")?, TcpListener::bind("127.0.0.1:0")?,
+            TcpListener::bind("127.0.0.1:0")?,
         ];
         let mut ports = [0u16; 5];
         for (slot, listener) in ports.iter_mut().zip(&listeners) { *slot = listener.local_addr()?.port(); }
         drop(listeners);
-        Ok(Self {
-            transport: "tcp".into(), ip: "127.0.0.1".into(),
-            shell_port: ports[0], iopub_port: ports[1], stdin_port: ports[2], control_port: ports[3], hb_port: ports[4],
-            key: Uuid::new_v4().simple().to_string(), signature_scheme: "hmac-sha256".into(),
-        })
+        Ok(Self { transport: "tcp".into(), ip: "127.0.0.1".into(), shell_port: ports[0], iopub_port: ports[1], stdin_port: ports[2], control_port: ports[3],
+            hb_port: ports[4], key: Uuid::new_v4().simple().to_string(), signature_scheme: "hmac-sha256".into() })
     }
 
     pub fn address(&self, port: u16) -> Result<String> {
@@ -60,16 +57,11 @@ fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// RAII handle for a Jupyter connection file on disk; removes the file on drop.
 #[derive(Debug)]
-pub struct ConnectionFile {
-    path: PathBuf,
-    info: ConnectionInfo,
-}
+pub struct ConnectionFile { path: PathBuf, info: ConnectionInfo }
 
 impl ConnectionFile {
     /// Allocate 5 distinct local ports and atomically write a temp connection file.
-    pub fn create_local(prefix: &str) -> Result<Self> {
-        Self::write_temp(ConnectionInfo::allocate_local()?, prefix)
-    }
+    pub fn create_local(prefix: &str) -> Result<Self> { Self::write_temp(ConnectionInfo::allocate_local()?, prefix) }
 
     /// Atomically write `info` to `{prefix}-kernel-{uuid}.json` in `env::temp_dir()`.
     pub fn write_temp(info: ConnectionInfo, prefix: &str) -> Result<Self> {
@@ -89,6 +81,4 @@ impl ConnectionFile {
     pub fn info(&self) -> &ConnectionInfo { &self.info }
 }
 
-impl Drop for ConnectionFile {
-    fn drop(&mut self) { let _ = fs::remove_file(&self.path); }
-}
+impl Drop for ConnectionFile { fn drop(&mut self) { let _ = fs::remove_file(&self.path); } }

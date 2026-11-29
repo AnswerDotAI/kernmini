@@ -741,8 +741,7 @@ pub async fn run_kernel(connection_file: impl AsRef<Path>, language: impl Langua
     result
 }
 
-/// Runs `run_kernel` on a new multi-threaded Tokio runtime, for a program that has none. The runtime awaits `language` first, so
-/// starting the language can use it, as `ThreadWorker::start` does.
+/// Runs `run_kernel` on a new multi-threaded Tokio runtime, for a program that has none. The runtime awaits `language` first, so starting the language can use it, as `ThreadWorker::start` does.
 pub fn run_kernel_blocking<L: Language>(connection_file: impl AsRef<Path>, language: impl Future<Output = Result<L>>) -> Result<()> {
     tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(async { run_kernel(connection_file, language.await?).await })
 }
@@ -958,15 +957,11 @@ pub async fn run_kernel_with_interrupter(connection_file: impl AsRef<Path>, lang
 }
 
 fn parse_env(content: &Value) -> std::result::Result<HashMap<String, Option<String>>, String> {
-    let Some(obj) = content.get("env").and_then(Value::as_object) else {
-        return Err("set_env_request requires an 'env' object".into());
-    };
+    let Some(obj) = content.get("env").and_then(Value::as_object) else { return Err("set_env_request requires an 'env' object".into()); };
     let mut env = HashMap::with_capacity(obj.len());
     for (k, v) in obj {
         let val = match v {
-            Value::String(s) => Some(s.clone()),
-            Value::Null => None,
-            _ => return Err(format!("env value for {k:?} must be a string or null")),
+            Value::String(s) => Some(s.clone()), Value::Null => None, _ => return Err(format!("env value for {k:?} must be a string or null"))
         };
         env.insert(k.clone(), val);
     }

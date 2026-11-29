@@ -53,13 +53,7 @@ fn symlinked_venv_launcher_preserves_venv_kernelspecs_and_python() {
 
     let spec_name = format!("ktest_{}", Uuid::new_v4().simple());
     install_kernelspec(
-        &spec_name,
-        &["python".into(), "-m".into(), "demo".into(), "-f".into(), "{connection_file}".into()],
-        "Demo",
-        "python",
-        Map::new(),
-        Some(&venv),
-    )
+        &spec_name, &["python".into(), "-m".into(), "demo".into(), "-f".into(), "{connection_file}".into()], "Demo", "python", Map::new(), Some(&venv))
     .unwrap();
 
     let dirs = kernelspec_dirs(Some(&launcher));

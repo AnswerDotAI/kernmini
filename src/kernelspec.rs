@@ -5,14 +5,11 @@ use std::collections::BTreeMap;
 use std::{env, fs, path::{Path, PathBuf}};
 
 const FALSY: [&str; 6] = ["no", "n", "false", "off", "0", "0.0"];
-#[cfg(not(windows))]
-const SYSTEM_DATA_DIRS: [&str; 2] = ["/usr/local/share/jupyter", "/usr/share/jupyter"];
+#[cfg(not(windows))] const SYSTEM_DATA_DIRS: [&str; 2] = ["/usr/local/share/jupyter", "/usr/share/jupyter"];
 
 fn var(name: &str) -> Option<PathBuf> { env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from) }
 
-fn env_flag(name: &str) -> Option<bool> {
-    env::var(name).ok().map(|v| !FALSY.contains(&v.to_lowercase().as_str()))
-}
+fn env_flag(name: &str) -> Option<bool> { env::var(name).ok().map(|v| !FALSY.contains(&v.to_lowercase().as_str())) }
 
 /// The user Jupyter data directory. `JUPYTER_DATA_DIR` overrides the platform default.
 pub fn jupyter_data_dir() -> Result<PathBuf> {
@@ -36,10 +33,7 @@ fn resolve_launcher(p: &Path) -> Option<PathBuf> {
     if p.is_absolute() { return Some(p.to_path_buf()); }
     if p.components().count() > 1 { return env::current_dir().ok().map(|cwd| cwd.join(p)); }
     let path_var = env::var_os("PATH")?;
-    for dir in env::split_paths(&path_var) {
-        let cand = dir.join(p);
-        if fs::metadata(&cand).is_ok_and(|m| m.is_file()) { return Some(cand); }
-    }
+    for dir in env::split_paths(&path_var) { let cand = dir.join(p); if fs::metadata(&cand).is_ok_and(|m| m.is_file()) { return Some(cand); } }
     None
 }
 
@@ -49,16 +43,16 @@ fn prefix_of_exe(exe: &Path) -> Option<PathBuf> {
     if prefix.as_os_str().is_empty() { None } else { Some(prefix.to_path_buf()) }
 }
 
-/// Python environment prefixes in search order: launcher prefix (preserving venv symlinks),
-/// optional `current_exe` fallback when `launcher` is `None`, then `VIRTUAL_ENV` and `CONDA_PREFIX`.
+/// Python environment prefixes in search order: launcher prefix (preserving venv symlinks), optional `current_exe` fallback when `launcher` is `None`, then `VIRTUAL_ENV` and `CONDA_PREFIX`.
 pub fn env_prefixes(launcher: Option<&Path>) -> Vec<PathBuf> {
     let mut envs = Vec::new();
     let mut push = |p: PathBuf| { if !p.as_os_str().is_empty() && !envs.contains(&p) { envs.push(p); } };
     match launcher {
         Some(p) => { if let Some(prefix) = resolve_launcher(p).and_then(|r| prefix_of_exe(&r)) { push(prefix); } }
         None => {
-            if let Some(arg0) = env::args_os().next().map(PathBuf::from)
-                && let Some(prefix) = resolve_launcher(&arg0).and_then(|r| prefix_of_exe(&r)) { push(prefix); }
+            if let Some(arg0) = env::args_os().next().map(PathBuf::from) && let Some(prefix) = resolve_launcher(&arg0).and_then(|r| prefix_of_exe(&r)) {
+                push(prefix);
+            }
             if let Ok(exe) = env::current_exe() && let Some(prefix) = prefix_of_exe(&exe) { push(prefix); }
         }
     }
@@ -84,15 +78,10 @@ fn system_data_dirs() -> Vec<PathBuf> {
     { var("PROGRAMDATA").into_iter().map(|d| d.join("jupyter")).collect() }
 }
 
-/// Jupyter kernelspec directories in `jupyter_core` search order, with legacy IPython last.
-/// `launcher` selects the executable path used to infer the owning Python environment prefix
-/// without following symlinks (passing `None` uses `argv[0]`, then `current_exe()`).
+/// Jupyter kernelspec directories in `jupyter_core` search order, with legacy IPython last. `launcher` selects the executable path used to infer the owning Python environment prefix without following symlinks (passing `None` uses `argv[0]`, then `current_exe()`).
 pub fn kernelspec_dirs(launcher: Option<&Path>) -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = env::var_os("JUPYTER_PATH")
-        .into_iter()
-        .flat_map(|v| env::split_paths(&v).collect::<Vec<_>>())
-        .filter(|p| !p.as_os_str().is_empty())
-        .collect();
+    let mut dirs: Vec<PathBuf> =
+        env::var_os("JUPYTER_PATH").into_iter().flat_map(|v| env::split_paths(&v).collect::<Vec<_>>()).filter(|p| !p.as_os_str().is_empty()).collect();
     let user = jupyter_data_dir().ok();
     let system = system_data_dirs();
     let envs = env_prefixes(launcher);
@@ -104,10 +93,7 @@ pub fn kernelspec_dirs(launcher: Option<&Path>) -> Vec<PathBuf> {
         (p.join("pyvenv.cfg").exists() || is_conda) && owned_by_current_user(p)
     };
     let prefer_env = env_flag("JUPYTER_PREFER_ENV_PATH").unwrap_or_else(|| envs.iter().any(is_env));
-    if prefer_env {
-        dirs.extend(env_dirs);
-        if let Some(u) = user { dirs.push(u); }
-    } else {
+    if prefer_env { dirs.extend(env_dirs); if let Some(u) = user { dirs.push(u); } } else {
         if let Some(u) = user { dirs.push(u); }
         dirs.extend(env_dirs);
     }
@@ -121,11 +107,7 @@ pub fn kernelspec_dirs(launcher: Option<&Path>) -> Vec<PathBuf> {
 
 /// A discovered kernelspec (`kernel.json` and its containing directory).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct KernelSpec {
-    pub name: String,
-    pub spec: Value,
-    pub dir: PathBuf,
-}
+pub struct KernelSpec { pub name: String, pub spec: Value, pub dir: PathBuf }
 
 impl KernelSpec {
     /// Launch command with `{resource_dir}` filled in and bare `python`/`python3` resolved to the owning environment.
@@ -137,9 +119,7 @@ impl KernelSpec {
             let envs = env_prefixes(launcher);
             let own = envs.iter().filter(|e| self.dir.starts_with(e.join("share").join("jupyter")));
             let python_rel = if cfg!(windows) { Path::new("Scripts/python.exe") } else { Path::new("bin/python") };
-            if let Some(python) = own.chain(&envs).map(|e| e.join(python_rel)).find(|p| p.exists()) {
-                argv[0] = python.to_string_lossy().into_owned();
-            }
+            if let Some(python) = own.chain(&envs).map(|e| e.join(python_rel)).find(|p| p.exists()) { argv[0] = python.to_string_lossy().into_owned(); }
         }
         argv
     }
@@ -175,8 +155,7 @@ fn fresh(name: &str, prefix: Option<&Path>) -> Result<PathBuf> {
     Ok(dest)
 }
 
-/// Write a `kernel.json` for `argv`, which must include `{connection_file}`, replacing kernelspec `name`.
-/// `extra` adds or replaces fields, such as `interrupt_mode`. Returns the kernelspec directory.
+/// Write a `kernel.json` for `argv`, which must include `{connection_file}`, replacing kernelspec `name`. `extra` adds or replaces fields, such as `interrupt_mode`. Returns the kernelspec directory.
 pub fn install_kernelspec(
     name: &str, argv: &[String], display_name: &str, language: &str, extra: Map<String, Value>, prefix: Option<&Path>) -> Result<PathBuf> {
     let dest = fresh(name, prefix)?;

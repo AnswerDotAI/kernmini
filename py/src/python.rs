@@ -63,8 +63,7 @@ fn py_buffers(value: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<u8>>> {
     value.try_iter()?.map(|item| Ok(item?.cast::<PyBytes>()?.as_bytes().to_vec())).collect()
 }
 
-/// Runs `f` with the GIL on one of Tokio's blocking threads. A cell that holds the GIL then blocks only that thread, never the worker
-/// threads that serve heartbeats and control requests.
+/// Runs `f` with the GIL on one of Tokio's blocking threads. A cell that holds the GIL then blocks only that thread, never the worker threads that serve heartbeats and control requests.
 async fn attach<T: Send + 'static>(f: impl FnOnce(Python<'_>) -> PyResult<T> + Send + 'static) -> Result<T> {
     task::spawn_blocking(move || Python::attach(f)).await?.map_err(Error::adapter)
 }
@@ -77,8 +76,7 @@ fn thread_ident(py: Python<'_>) -> PyResult<libc::c_ulong> { py.import("threadin
 /// The thread that runs the kernel and the parent session's event loop.
 static MAIN_THREAD: OnceLock<libc::c_ulong> = OnceLock::new();
 
-/// Whether kernmini interrupts user code on `thread` with SIGINT. Python runs signal handlers only on the main thread. SIGINT also
-/// ends a blocking system call there, such as `time.sleep`.
+/// Whether kernmini interrupts user code on `thread` with SIGINT. Python runs signal handlers only on the main thread. SIGINT also ends a blocking system call there, such as `time.sleep`.
 fn signals(thread: libc::c_ulong) -> bool { cfg!(unix) && MAIN_THREAD.get() == Some(&thread) }
 
 /// A session's state for `kernmini.user_code()`, shared by its executions and, in the parent session, by the SIGINT handler.
@@ -101,8 +99,7 @@ fn lock(code: &Mutex<UserCode>) -> MutexGuard<'_, UserCode> { code.lock().expect
 struct Delivery { hook: bool, task: Py<PyAny>, interrupts: Interrupts }
 
 impl Delivery {
-    /// Handles one interrupt request on the engine's thread. The engine must never wait for the GIL. A separate thread does the work
-    /// that needs it.
+    /// Handles one interrupt request on the engine's thread. The engine must never wait for the GIL. A separate thread does the work that needs it.
     fn request(self: &Arc<Self>) -> Result<()> {
         self.interrupts.interrupted.store(true, AtomicOrdering::Release);
         if !self.hook {
@@ -128,8 +125,7 @@ impl Delivery {
         Ok(())
     }
 
-    /// Calls the shell's `interrupt()` hook if it has one. Otherwise it injects `KeyboardInterrupt` into user code on a subshell's
-    /// thread. It also asks the event loop to cancel the task for an interrupt that user code never receives.
+    /// Calls the shell's `interrupt()` hook if it has one. Otherwise it injects `KeyboardInterrupt` into user code on a subshell's thread. It also asks the event loop to cancel the task for an interrupt that user code never receives.
     fn deliver(&self, py: Python<'_>) -> PyResult<()> {
         if self.hook { self.interrupts.target.call_method0(py, "interrupt")?; return Ok(()); }
         let thread = {
@@ -150,8 +146,7 @@ impl Delivery {
     }
 }
 
-/// Cancels an execution's task for an interrupt that user code never received. The event loop calls it when the loop next runs.
-/// The task is then waiting at an `await`, or finished.
+/// Cancels an execution's task for an interrupt that user code never received. The event loop calls it when the loop next runs. The task is then waiting at an `await`, or finished.
 #[pyclass]
 struct DeferredCancel { task: Py<PyAny>, code: SharedUserCode }
 
@@ -181,8 +176,7 @@ impl ExecutionSink {
         self.context.set_interrupt_handler(Arc::new(move || delivery.request())).map_err(py_error)
     }
 
-    /// `kernmini.user_code()` returns the current execution's sink. An interrupt that arrived before the block raises
-    /// `KeyboardInterrupt` as it starts.
+    /// `kernmini.user_code()` returns the current execution's sink. An interrupt that arrived before the block raises `KeyboardInterrupt` as it starts.
     fn __enter__(&self, py: Python<'_>) -> PyResult<()> {
         let Some(interrupts) = &self.interrupts else { return Ok(()) };
         let thread = thread_ident(py)?;
@@ -255,8 +249,7 @@ struct SignalRouter { interrupt: KernelInterrupter, code: SharedUserCode }
 
 #[pymethods]
 impl SignalRouter {
-    /// The SIGINT that kernmini sends raises `KeyboardInterrupt` in user code on the main thread. Any other SIGINT, such as Ctrl-C in
-    /// a terminal, interrupts the whole kernel.
+    /// The SIGINT that kernmini sends raises `KeyboardInterrupt` in user code on the main thread. Any other SIGINT, such as Ctrl-C in a terminal, interrupts the whole kernel.
     fn __call__(&self, _signum: i32, _frame: Py<PyAny>) -> PyResult<()> {
         let raise = {
             let mut code = lock(&self.code);
@@ -553,8 +546,7 @@ fn run_kernel<'py>(
                 } => Ok(()),
             }
         } else { kernmini::run_kernel_with_interrupter(connection_file, language, interrupt).await };
-        #[cfg(not(unix))]
-        let result = kernmini::run_kernel_with_interrupter(connection_file, language, interrupt).await;
+        #[cfg(not(unix))] let result = kernmini::run_kernel_with_interrupter(connection_file, language, interrupt).await;
         #[cfg(unix)]
         if owns_process_group {
             if let Err(error) = &result { eprintln!("kernel failed: {error}"); }
