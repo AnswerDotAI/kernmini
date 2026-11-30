@@ -3,6 +3,8 @@
 import contextvars
 from contextlib import contextmanager
 
+__all__ = ["subshell", "sidecar"]
+
 _subshell = contextvars.ContextVar("kernmini_subshell", default=None)
 
 
