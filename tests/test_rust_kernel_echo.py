@@ -5,7 +5,7 @@ import asyncio
 import pytest
 from conkernelclient import run_kernel
 
-from test_kernel_echo import ROOT, _until_stream, _watch, echo_kernel_story
+from test_kernel_echo import ROOT, _one, _run, _until_stream, _watch, echo_kernel_story
 
 
 RUST_ECHO_ARGV = ['cargo', 'run', '--quiet', '--manifest-path', str(ROOT/'Cargo.toml'),
@@ -34,5 +34,6 @@ async def test_rust_language_story():
         assert next(m for m in messages if m['msg_type']=='execute_reply')['content']['ename'] == 'KernelError'
         assert messages[-1]['content']['execution_state'] == 'idle'
         assert (await kc.reply('still here', timeout=5))['content']['status'] == 'ok'
+        assert _one(await _run(kc, 'recall'), 'execute_result')['content']['data']['text/plain'] == 'still here'
         unsupported = await kc.ctl.set_env(env=dict(KERNMINI_TEST_ENV='1'), timeout=5)
         assert (unsupported['content']['status'], unsupported['content']['ename']) == ('error', 'SetEnvNotSupported')

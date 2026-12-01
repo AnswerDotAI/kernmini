@@ -1,10 +1,10 @@
 use kernmini::{Error, ErrorKind, ExecuteOutcome, ExecuteRequest, ExecutionContext, KernelInfo, LanguageError, LanguageEvent, LanguageSession, Result};
 use serde_json::json;
-use std::env;
+use std::{env, sync::{Arc, Mutex}};
 use tokio::time;
 
-#[derive(Clone)]
-struct EchoSession;
+#[derive(Clone, Default)]
+struct EchoSession { previous: Arc<Mutex<String>> }
 
 #[async_trait::async_trait]
 impl LanguageSession for EchoSession {
@@ -14,6 +14,8 @@ impl LanguageSession for EchoSession {
     }
 
     async fn execute(&self, request: ExecuteRequest, context: ExecutionContext) -> Result<ExecuteOutcome> {
+        let previous = std::mem::replace(&mut *self.previous.lock().unwrap(), request.code.clone());
+        if request.code == "recall" { return Ok(ExecuteOutcome { result: Some(json!({"text/plain": previous})), ..Default::default() }); }
         if request.code == "adapter-error" { return Err(Error::adapter("echo adapter failed")); }
         context.emit(LanguageEvent::Stream { name: "stdout".into(), text: format!("echo: {}\n", request.code) }).await?;
         if let Some(seconds) = request.code.strip_prefix("sleep:") {
@@ -27,5 +29,5 @@ impl LanguageSession for EchoSession {
 #[tokio::main]
 async fn main() -> Result<()> {
     let connection_file = env::args().nth(1).ok_or_else(|| Error::new(ErrorKind::InvalidInput, "usage: kernmini-echo CONNECTION_FILE"))?;
-    kernmini::run_kernel(connection_file, EchoSession).await
+    kernmini::run_kernel(connection_file, EchoSession::default()).await
 }
