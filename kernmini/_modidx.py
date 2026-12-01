@@ -17,3 +17,5 @@ d = { 'settings': { 'branch': 'main',
                           'kernmini.ThreadWorker.shutdown': ('api/kernmini.html#threadworker.shutdown', 'kernmini/__init__.py'),
                           'kernmini.install_kernelspec': ('api/kernmini.html#install_kernelspec', 'kernmini/__init__.py'),
                           'kernmini.install_kernelspec_dir': ('api/kernmini.html#install_kernelspec_dir', 'kernmini/__init__.py')}}}
+
+docs = {'API': ['kernmini']}
