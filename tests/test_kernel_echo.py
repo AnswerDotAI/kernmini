@@ -149,7 +149,7 @@ async def test_hold_timeout():
 async def test_threaded_interpreter(tmp_path, subshell_id):
     record_path = tmp_path/'shutdown.json'
     argv = [sys.executable, str(ROOT/'tests'/'thread_kernel.py'), str(record_path), '{connection_file}']
-    async with run_kernel('threaded-echo', argv) as (_, kc):
+    async with run_kernel('threaded-echo', argv) as (km, kc):
         kwargs = dict(subshell_id=subshell_id) if subshell_id else {}
         assert (await kc.shell_request('is_complete_request', code='thread', **kwargs))['content']['status'] == 'complete'
         msgs = await _run(kc, 'thread', **kwargs)
@@ -163,7 +163,9 @@ async def test_threaded_interpreter(tmp_path, subshell_id):
         if subshell_id:
             assert (await kc.ctl.delete_subshell(subshell_id=subshell_id, timeout=5))['content']['status'] == 'ok'
             record = json.loads(record_path.read_text())
-        else: await kc.ctl.shutdown(restart=False, timeout=5)
+        else:
+            await kc.ctl.shutdown(restart=False, timeout=5)
+            await km.finish_shutdown()
     if not subshell_id: record = json.loads(record_path.read_text())
     assert record['init'] == record['execute'] == record['drop'] == worker_id
     assert record['loop'] == record['shutdown'] != worker_id
