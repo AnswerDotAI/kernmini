@@ -505,15 +505,8 @@ fn pop_runnable(queue: &mut BinaryHeap<QueueItem>, execution_active: bool, held:
 }
 
 struct Shell<L: LanguageSession> {
-    services: ShellServices<L>,
-    incoming: mpsc::Receiver<Inbound>,
-    controls: mpsc::Receiver<ShellControl>,
-    queue: BinaryHeap<QueueItem>,
-    order: u64,
-    held: Option<Held>,
-    active: Option<ActiveExecution>,
-    stopping: bool,
-    interrupting: bool,
+    services: ShellServices<L>, incoming: mpsc::Receiver<Inbound>, controls: mpsc::Receiver<ShellControl>, queue: BinaryHeap<QueueItem>, order: u64,
+    held: Option<Held>, active: Option<ActiveExecution>, stopping: bool, interrupting: bool,
     /// The count of the last execution that stored history, 0 before the first. As in IPython, every other request reports it.
     execution_count: u64,
 }

@@ -83,8 +83,7 @@ fn signals(thread: libc::c_ulong) -> bool { cfg!(unix) && MAIN_THREAD.get() == S
 #[derive(Default)]
 struct UserCode {
     /// The thread running code inside `user_code()`, and how deeply `user_code()` blocks nest there.
-    thread: Option<libc::c_ulong>,
-    depth: u32,
+    thread: Option<libc::c_ulong>, depth: u32,
     /// An interrupt of the current execution that nothing has delivered yet.
     pending: bool,
     /// kernmini has sent SIGINT to the main thread, and the SIGINT handler hasn't run yet.

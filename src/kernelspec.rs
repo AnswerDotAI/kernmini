@@ -27,14 +27,12 @@ pub fn kernels_dir(prefix: Option<&Path>) -> Result<PathBuf> {
     Ok(match prefix { Some(prefix) => prefix.join("share").join("jupyter"), None => jupyter_data_dir()? }.join("kernels"))
 }
 
-/// Resolve a launcher path without following symlinks (so a venv `bin/` symlink keeps its venv prefix).
-fn resolve_launcher(p: &Path) -> Option<PathBuf> {
-    if p.as_os_str().is_empty() { return None; }
-    if p.is_absolute() { return Some(p.to_path_buf()); }
-    if p.components().count() > 1 { return env::current_dir().ok().map(|cwd| cwd.join(p)); }
-    let path_var = env::var_os("PATH")?;
-    for dir in env::split_paths(&path_var) { let cand = dir.join(p); if fs::metadata(&cand).is_ok_and(|m| m.is_file()) { return Some(cand); } }
-    None
+/// Make an explicit path absolute or find a bare name on `PATH`, preserving symlinks such as a launcher in a venv.
+pub fn resolve_program(program: &Path) -> Option<PathBuf> {
+    let path = if program.parent()?.as_os_str().is_empty() {
+        env::split_paths(&env::var_os("PATH")?).map(|dir| dir.join(program)).find(|p| p.is_file())?
+    } else { program.to_path_buf() };
+    std::path::absolute(path).ok()
 }
 
 fn prefix_of_exe(exe: &Path) -> Option<PathBuf> {
@@ -43,21 +41,38 @@ fn prefix_of_exe(exe: &Path) -> Option<PathBuf> {
     if prefix.as_os_str().is_empty() { None } else { Some(prefix.to_path_buf()) }
 }
 
-/// Python environment prefixes in search order: launcher prefix (preserving venv symlinks), optional `current_exe` fallback when `launcher` is `None`, then `VIRTUAL_ENV` and `CONDA_PREFIX`.
-pub fn env_prefixes(launcher: Option<&Path>) -> Vec<PathBuf> {
+fn launcher_prefixes(launcher: Option<&Path>) -> Vec<PathBuf> {
     let mut envs = Vec::new();
     let mut push = |p: PathBuf| { if !p.as_os_str().is_empty() && !envs.contains(&p) { envs.push(p); } };
     match launcher {
-        Some(p) => { if let Some(prefix) = resolve_launcher(p).and_then(|r| prefix_of_exe(&r)) { push(prefix); } }
+        Some(p) => { if let Some(prefix) = resolve_program(p).and_then(|r| prefix_of_exe(&r)) { push(prefix); } }
         None => {
-            if let Some(arg0) = env::args_os().next().map(PathBuf::from) && let Some(prefix) = resolve_launcher(&arg0).and_then(|r| prefix_of_exe(&r)) {
+            if let Some(arg0) = env::args_os().next().map(PathBuf::from) && let Some(prefix) = resolve_program(&arg0).and_then(|r| prefix_of_exe(&r)) {
                 push(prefix);
             }
             if let Ok(exe) = env::current_exe() && let Some(prefix) = prefix_of_exe(&exe) { push(prefix); }
         }
     }
-    for name in ["VIRTUAL_ENV", "CONDA_PREFIX"] { if let Some(p) = var(name) { push(p); } }
     envs
+}
+
+/// Python environment prefixes in search order: launcher prefix (preserving venv symlinks), optional `current_exe` fallback when `launcher` is `None`, then `VIRTUAL_ENV` and `CONDA_PREFIX`.
+pub fn env_prefixes(launcher: Option<&Path>) -> Vec<PathBuf> {
+    let mut envs = launcher_prefixes(launcher);
+    for name in ["VIRTUAL_ENV", "CONDA_PREFIX"] { if let Some(p) = var(name) && !envs.contains(&p) { envs.push(p); } }
+    envs
+}
+
+fn prefix_python(prefix: &Path, cmd: &str) -> Option<PathBuf> {
+    #[cfg(windows)] let cands = ["Scripts/python.exe"];
+    #[cfg(not(windows))] let cands = if cmd == "python3" { ["bin/python3", "bin/python"] } else { ["bin/python", "bin/python3"] };
+    cands.into_iter().map(|rel| prefix.join(rel)).find(|p| fs::metadata(p).is_ok_and(|m| m.is_file()))
+}
+
+fn resolve_python(cmd: &str, launcher: Option<&Path>) -> Option<PathBuf> {
+    let active = ["VIRTUAL_ENV", "CONDA_PREFIX"].into_iter().filter_map(var);
+    let prefixes = active.chain(launcher_prefixes(launcher));
+    prefixes.into_iter().find_map(|p| prefix_python(&p, cmd)).or_else(|| resolve_program(Path::new(if cfg!(windows) { "python.exe" } else { cmd })))
 }
 
 fn owned_by_current_user(p: &Path) -> bool {
@@ -110,16 +125,13 @@ pub fn kernelspec_dirs(launcher: Option<&Path>) -> Vec<PathBuf> {
 pub struct KernelSpec { pub name: String, pub spec: Value, pub dir: PathBuf }
 
 impl KernelSpec {
-    /// Launch command with `{resource_dir}` filled in and bare `python`/`python3` resolved to the owning environment.
+    /// Launch command with `{resource_dir}` filled in and bare `python`/`python3` resolved through active `VIRTUAL_ENV`, `CONDA_PREFIX`, launcher prefix, then `PATH`.
     pub fn argv(&self, launcher: Option<&Path>) -> Vec<String> {
         let dir = self.dir.to_string_lossy();
         let mut argv: Vec<String> =
             self.spec["argv"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|a| a.replace("{resource_dir}", &dir)).collect();
-        if matches!(argv.first().map(String::as_str), Some("python" | "python3")) {
-            let envs = env_prefixes(launcher);
-            let own = envs.iter().filter(|e| self.dir.starts_with(e.join("share").join("jupyter")));
-            let python_rel = if cfg!(windows) { Path::new("Scripts/python.exe") } else { Path::new("bin/python") };
-            if let Some(python) = own.chain(&envs).map(|e| e.join(python_rel)).find(|p| p.exists()) { argv[0] = python.to_string_lossy().into_owned(); }
+        if let Some(cmd @ ("python" | "python3")) = argv.first().map(String::as_str) && let Some(python) = resolve_python(cmd, launcher) {
+            argv[0] = python.to_string_lossy().into_owned();
         }
         argv
     }
