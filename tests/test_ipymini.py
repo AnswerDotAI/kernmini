@@ -161,14 +161,7 @@ async def test_ipython_story():
 
 
 if __name__ == "__main__":
-    from ipymini.shell import MiniShell
+    from ipymini.shell import make_shell_factory
     from kernmini import run_kernel as serve_kernel
 
-    user_ns, first = {}, True
-    def shell_factory():
-        global first
-        shell = MiniShell(request_input=lambda *_: "", user_ns=user_ns, use_singleton=first)
-        first = False
-        return shell
-
-    serve_kernel(sys.argv[-1], shell_factory, loop_factory=asyncio.new_event_loop)
+    serve_kernel(sys.argv[-1], make_shell_factory(), loop_factory=asyncio.new_event_loop)
