@@ -133,6 +133,7 @@ async def test_python_adapter_story():
         assert _one(await _run(kc, 'env:KERNMINI_TEST_ENV'), 'execute_result')['content']['data']['text/plain'] == "'updated'"
         assert (await kc.ctl.set_env(env=dict(KERNMINI_TEST_ENV=None), timeout=5))['content']['status'] == 'ok'
         assert _one(await _run(kc, 'env:KERNMINI_TEST_ENV'), 'execute_result')['content']['data']['text/plain'] == 'None'
+        assert _one(await _run(kc, 'meta', metadata=dict(tag='v1')), 'execute_result')['content']['data']['application/json'] == dict(tag='v1')
         bad = await kc.ctl.set_env(env=dict(KERNMINI_TEST_ENV=123), timeout=5)
         assert (bad['content']['status'], bad['content']['ename']) == ('error', 'InvalidInput')
 

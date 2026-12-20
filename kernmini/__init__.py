@@ -4,8 +4,9 @@ Supply a `shell_factory` whose instance implements `execute` (plus optional `com
 
 ```python
 class EchoShell:
-    def __init__(self): self.stream = None
-    def execute(self, code, **kw): self.stream("stdout", code)
+    def __init__(self): self.kernel = None
+    def bind_kernel(self, kernel): self.kernel = kernel
+    def execute(self, code, **kw): self.kernel.stream("stdout", code)
 
 run_kernel(connection_file, EchoShell)
 ```
@@ -21,7 +22,7 @@ from ._native import __version__
 
 __all__ = [
     "__version__",
-    "run_kernel", "user_code", "KernelError",
+    "run_kernel", "user_code", "CommandGroup", "KernelError",
     "subshell", "sidecar",
     "ThreadWorker",
     "install_kernelspec", "install_kernelspec_dir",
@@ -64,7 +65,7 @@ def run_kernel(
 
 
 from ._bridge import user_code
-from ._native import KernelError
+from ._native import CommandGroup, KernelError
 
 
 """## Subshells and sidecars

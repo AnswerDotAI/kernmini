@@ -48,31 +48,30 @@ class NativeKernel:
     def __init__(self, target): self.target,self.iopub = target,_IOPub()
     def subshell(self): return subshell()
     def sidecar(self): return sidecar()
+
+    def stream(self, name, text):
+        sink = _current.get()
+        if sink is not None: sink.stream(name, text)
+
+    def request_input(self, prompt, password=False):
+        sink = _current.get()
+        if sink is not None: return sink.input(prompt, password)
+        from ._native import KernelError
+        error = KernelError('input requested outside an execution')
+        error.kind = 'Unavailable'
+        raise error
+
     def current_parent(self):
         sink = _current.get()
         return sink.parent() if sink is not None else {}
+
+    def current_metadata(self):
+        sink = _current.get()
+        return sink.metadata() if sink is not None else {}
+
     def get_parent(self, channel=None): return self.current_parent()
     @property
     def comm_manager(self): return self.target.comm_manager
-
-
-def stream(name, text):
-    sink = _current.get()
-    if sink is not None: sink.stream(name, text)
-
-
-def display(event):
-    sink = _current.get()
-    if sink is not None: sink.display(event)
-
-
-def request_input(prompt, password):
-    sink = _current.get()
-    if sink is not None: return sink.input(prompt, password)
-    from ._native import KernelError
-    error = KernelError('input requested outside an execution')
-    error.kind = 'Unavailable'
-    raise error
 
 
 def user_code():
@@ -82,8 +81,6 @@ def user_code():
 
 
 def bind_shell(target):
-    for method,callback in [('set_stream_sender', stream), ('set_display_sender', display), ('set_input_sender', request_input)]:
-        if hasattr(target, method): getattr(target, method)(callback)
     if hasattr(target, 'bind_kernel'): target.bind_kernel(NativeKernel(target))
 
 
@@ -97,10 +94,7 @@ async def execute(target, sink, code, **kwargs):
     token = _current.set(sink)
     subshell_token = _subshell.set(sink)
     sink.started(asyncio.current_task())
-    try:
-        context = target.execution_context(allow_stdin=kwargs["allow_stdin"], silent=kwargs["silent"]) \
-            if hasattr(target, "execution_context") else nullcontext()
-        with context: return await target.execute(code, **kwargs)
+    try: return await target.execute(code, **kwargs)
     finally:
         _subshell.reset(subshell_token)
         _current.reset(token)
