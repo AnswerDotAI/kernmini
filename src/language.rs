@@ -39,8 +39,7 @@ impl Default for ExecuteOutcome {
 
 #[derive(Clone, Debug)]
 pub enum LanguageEvent {
-    Stream { name: String, text: String }, Display { event: Value, buffers: Vec<Vec<u8>> },
-    Message { msg_type: String, content: Value, metadata: Value, identity: Option<Vec<u8>>, buffers: Vec<Vec<u8>> }
+    Stream { name: String, text: String }, Message { msg_type: String, content: Value, metadata: Value, identity: Option<Vec<u8>>, buffers: Vec<Vec<u8>> }
 }
 
 pub(crate) enum ContextMessage {
@@ -135,6 +134,7 @@ impl ExecutionContext {
     /// This execution's count. kernmini keeps one count for each session, numbered as IPython numbers them.
     pub fn execution_count(&self) -> u64 { self.execution_count }
     pub fn parent(&self) -> Value { self.parent.as_ref().clone() }
+    pub fn metadata(&self) -> &Value { &self.parent["metadata"] }
 
     pub fn interrupted(&self) -> bool { self.interrupt.requested() }
 

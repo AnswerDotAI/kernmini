@@ -180,21 +180,6 @@ impl KernelServices {
 async fn publish_event(iopub: &Iopub, session: &Session, request: &Message, event: LanguageEvent, silent: bool) -> Result<()> {
     match event {
         LanguageEvent::Stream { name, text } if !silent => { send_iopub(iopub, session, request, "stream", json!({"name": name, "text": text})).await?; }
-        LanguageEvent::Display { event, buffers } if !silent => {
-            let (msg_type, content) = if event.get("type").and_then(Value::as_str) == Some("clear_output") {
-                ("clear_output", json!({"wait": event.get("wait").and_then(Value::as_bool).unwrap_or(false)}))
-            } else {
-                let msg_type = if event.get("update").and_then(Value::as_bool).unwrap_or(false) { "update_display_data" } else { "display_data" };
-                (msg_type, json!({
-                    "data": event.get("data").cloned().unwrap_or_else(|| json!({})),
-                    "metadata": event.get("metadata").cloned().unwrap_or_else(|| json!({})),
-                    "transient": event.get("transient").cloned().unwrap_or_else(|| json!({})),
-                }))
-            };
-            let mut message = session.message(msg_type, content, Some(request));
-            message.buffers = buffers.into_iter().map(Bytes::from).collect();
-            iopub.publish(message).await?;
-        }
         LanguageEvent::Message { msg_type, content, metadata, identity, buffers } if !silent => {
             let mut message = session.message(&msg_type, content, Some(request));
             message.metadata = metadata.as_object().cloned().unwrap_or_default();

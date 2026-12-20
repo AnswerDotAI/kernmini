@@ -213,6 +213,8 @@ impl ExecutionSink {
 
     fn parent(&self, py: Python<'_>) -> PyResult<Py<PyAny>> { json_to_py(py, &self.context.parent()) }
 
+    fn metadata(&self, py: Python<'_>) -> PyResult<Py<PyAny>> { json_to_py(py, self.context.metadata()) }
+
     fn publish(
         &self, py: Python<'_>, msg_type: String, content: &Bound<'_, PyAny>, metadata: &Bound<'_, PyAny>, identity: &Bound<'_, PyAny>,
         buffers: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -225,16 +227,6 @@ impl ExecutionSink {
     fn stream(&self, py: Python<'_>, name: String, text: &Bound<'_, PyString>) -> PyResult<()> {
         let text = text.to_string_lossy().into_owned();
         py.detach(|| self.context.emit_blocking(LanguageEvent::Stream { name, text })).map_err(py_error)
-    }
-
-    fn display(&self, py: Python<'_>, event: &Bound<'_, PyAny>) -> PyResult<()> {
-        let event = event.cast::<PyDict>()?;
-        let buffer_value = event.get_item("buffers")?;
-        let buffers = buffer_value.as_ref().map(|value| py_buffers(value.as_any())).transpose()?.unwrap_or_default();
-        let clean = event.copy()?;
-        if buffer_value.is_some() { clean.del_item("buffers")? }
-        let event = LanguageEvent::Display { event: py_to_json(py, clean.as_any())?, buffers };
-        py.detach(|| self.context.emit_blocking(event)).map_err(py_error)
     }
 
     fn input(&self, py: Python<'_>, prompt: String, password: bool) -> PyResult<String> {
@@ -438,9 +430,6 @@ impl LanguageSession for PyLanguageSession {
                         text: stream["text"].as_str().unwrap_or("").into() }).await?;
             }
         }
-        if let Some(displays) = value.get("display").and_then(Value::as_array) {
-            for display in displays { context.emit(LanguageEvent::Display { event: display.clone(), buffers: vec![] }).await?; }
-        }
         let mut error = value.get("error").filter(|error| !error.is_null()).map(|error| LanguageError {
             ename: error["ename"].as_str().unwrap_or("Error").to_owned(), evalue: error["evalue"].as_str().unwrap_or("").to_owned(),
             traceback: error["traceback"].as_array().map(|lines| lines.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default() });
@@ -519,6 +508,31 @@ impl LanguageSession for PyLanguageSession {
     }
 }
 
+// Parent death can bypass Python shutdown. Include active foreground jobs
+// in the kernel's last process-group cleanup without needing the GIL.
+static COMMAND_GROUPS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+
+/// Include a command's private POSIX process group in standalone kernel teardown.
+#[pyclass]
+struct CommandGroup { pid: i32 }
+
+#[pymethods]
+impl CommandGroup {
+    #[new]
+    fn new(pid: i32) -> PyResult<Self> { if pid <= 1 { return Err(PyValueError::new_err("expected a child process group ID")); } Ok(Self { pid }) }
+
+    fn __enter__(&self) { COMMAND_GROUPS.lock().unwrap().push(self.pid); }
+
+    #[pyo3(signature = (*_exc_info))]
+    fn __exit__(&self, _exc_info: &Bound<'_, PyTuple>) { COMMAND_GROUPS.lock().unwrap().retain(|&pid| pid != self.pid); }
+}
+
+#[cfg(unix)]
+fn signal_groups(signal: i32) {
+    for &pid in COMMAND_GROUPS.lock().unwrap().iter() { unsafe { libc::killpg(pid, signal); } }
+    unsafe { libc::killpg(libc::getpid(), signal); }
+}
+
 #[pyfunction]
 #[pyo3(signature = (connection_file, target, factory, loop_factory, owns_process_group, parent_pid))]
 fn run_kernel<'py>(
@@ -549,9 +563,9 @@ fn run_kernel<'py>(
         #[cfg(unix)]
         if owns_process_group {
             if let Err(error) = &result { eprintln!("kernel failed: {error}"); }
-            unsafe { libc::killpg(libc::getpid(), libc::SIGTERM); }
+            signal_groups(libc::SIGTERM);
             time::sleep(std::time::Duration::from_millis(60)).await;
-            unsafe { libc::killpg(libc::getpid(), libc::SIGKILL); }
+            signal_groups(libc::SIGKILL);
         }
         result.map_err(py_error)?;
         Ok(())
@@ -584,6 +598,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     pyo3_async_runtimes::tokio::init(runtime);
     crate::python_dap::register(module)?;
     crate::python_worker::register(module)?;
+    module.add_class::<CommandGroup>()?;
     module.add("KernelError", module.py().get_type::<KernelError>())?;
     module.add_function(wrap_pyfunction!(run_kernel, module)?)?;
     module.add_function(wrap_pyfunction!(install_kernelspec, module)?)?;

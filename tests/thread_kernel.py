@@ -30,17 +30,18 @@ class ThreadShell(EchoShell):
         self.loop = asyncio.get_running_loop()
         self.stopped,self.record = threading.Event(),dict(loop=threading.get_ident())
 
-    def bind_kernel(self, kernel): assert asyncio.get_event_loop() is self.loop
+    def bind_kernel(self, kernel):
+        assert asyncio.get_event_loop() is self.loop
+        super().bind_kernel(kernel)
 
     @classmethod
     async def create(cls):
         shell = cls()
         shell.worker = await ThreadWorker.start(
-            lambda: Interpreter(lambda *args: shell._stream(*args), shell.stopped, shell.record), stack_size=64*1024*1024)
+            lambda: Interpreter(lambda *args: shell.kernel.stream(*args), shell.stopped, shell.record), stack_size=64*1024*1024)
         return shell
 
-    async def execute(self, code, **kwargs):
-        return await self.worker.call(lambda interpreter: interpreter.execute(code))
+    async def execute(self, code, **kwargs): return await self.worker.call(lambda interpreter: interpreter.execute(code))
 
     async def is_complete(self, code): return await self.worker.call(lambda interpreter: dict(status='complete'))
 

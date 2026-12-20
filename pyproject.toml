@@ -23,7 +23,7 @@ test = [
   "conkernelclient>=0.0.23",
   "debugpy>=1.8.21",
   "jupywire>=0.0.1",
-  "loopmini>=0.2.0",
+  "loopmini>=0.2.4",
   "pytest>=9.1.1",
   "pytest-asyncio",
   "pytest-timeout",

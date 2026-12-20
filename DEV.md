@@ -42,7 +42,7 @@ Ordinary adapter request failures produce an error reply and idle rather than si
 
 Each shell session is driven by one scheduler object which owns its queue, active execution, hold, and interruption state. Shared transport and language handles live in its services object. Output from executions and comm handlers uses the same event pump, so stream, display, buffer, flush, and parent-routing behavior cannot diverge between the two paths.
 
-An execute receives an `ExecutionContext`. It emits streams and displays, requests stdin, publishes arbitrary messages, observes or registers for interruption, and opens subshell routes. The engine converts these events into correctly parented Jupyter messages.
+An execute receives an `ExecutionContext`. It emits streams, publishes Jupyter messages (including display updates and clears), requests stdin, observes or registers for interruption, and opens subshell routes. The engine converts these events into correctly parented Jupyter messages.
 
 `run_kernel` installs Tokio SIGINT handling. `run_kernel_with_interrupter` lets an embedding host supply its own `KernelInterrupter`.
 
@@ -65,15 +65,11 @@ A Python shell provides:
 
 The adapter uses optional capabilities when present:
 
-- `set_stream_sender(sender)` and `set_display_sender(sender)` install live output callbacks.
-- `set_input_sender(sender)` installs blocking `(prompt, password) -> str` input routing.
-- `bind_kernel(kernel)` exposes the small kernel proxy expected by IPython integrations.
-- `execution_context(allow_stdin=, silent=)` wraps execution capture.
+- `bind_kernel(kernel)` provides the kernel proxy with `stream(name, text)`, `request_input(prompt, password=False)`, `iopub.send(msg_type, content=..., metadata=..., ident=..., buffers=...)`, `current_metadata()`, `current_parent()` / `get_parent()`, `subshell()`, `sidecar()`, and `comm_manager` (forwarded from the shell).
 - `output_context()` wraps output from comm handlers.
 - `complete`, `inspect`, `is_complete`, and `history` provide language services. They may be synchronous or awaitable; omitted services use the same default replies as Rust sessions.
 - `debug_request` and a `debugger.event_callback` provide language-specific DAP integration; `kernmini._native.DapClient` is the optional shared transport.
 - `comm_info` and `message` provide the language's comm manager and incoming comm dispatch. Both may be synchronous or awaitable. Kernmini knows nothing about IPython or ipymini comm objects.
-- `comm_manager`, when exposed by the shell, is available through the kernel proxy passed to `bind_kernel`.
 - `interrupt()` is a synchronous native-language interrupt hook, called on a thread of its own instead of cancelling Python execution. It must be thread-safe and return promptly; it should signal the interpreter, not queue behind its execution.
 - `shutdown()` runs on the shell's owning loop before that loop stops. It may be synchronous or awaitable.
 - `set_env(env)` updates environment variables from a `set_env_request` dict mapping names to string values or `None`. It may be synchronous or awaitable; omitting it replies `SetEnvNotSupported`.
@@ -147,13 +143,13 @@ Each operation publishes its result on IOPub:
 
 ## Output and stdin
 
-`ExecutionContext` is the single output boundary. Native async producers call `emit(LanguageEvent).await`; producers on synchronous execution threads call `emit_blocking(LanguageEvent)`. Both return an error if the output channel has closed. The Python callbacks release the GIL while sending. The Rust engine associates every stream, display, buffer, stdin request, and arbitrary published message with its execution before sending it over IOPub or stdin. The PyO3 adapter keeps the current context in a ContextVar so Python callbacks and IPython comm handlers reach the correct sink.
+`ExecutionContext` is the single output boundary. Native async producers call `emit(LanguageEvent).await`; producers on synchronous execution threads call `emit_blocking(LanguageEvent)`. Both return an error if the output channel has closed. The Python callbacks release the GIL while sending. The Rust engine associates every stream, published message, buffer, and stdin request with its execution before sending it over IOPub or stdin. The PyO3 adapter keeps the current context in a ContextVar so Python callbacks and IPython comm handlers reach the correct sink.
 
 The engine gives the parent session a parentless context at startup, through `LanguageSession::set_kernel_context`. The Python adapter publishes comm messages through it when no execution is current, such as messages from a task that an extension starts with the kernel. These messages carry an empty parent header.
 
 `KERNMINI_IOPUB_QMAX` bounds each execution's event queue and each IOPub peer's outgoing queue, in messages, and defaults to 10000. Full queues wait for space instead of dropping events; a slow direct IOPub subscriber can slow execution. This is not an output-byte limit. Environment configuration is read once when the kernel starts and shared by its parent and child sessions.
 
-The existing output pump drains at most one queue capacity per batch and joins adjacent same-name stream events with `String::push_str`. It never waits to fill a batch or merges across stream-name changes, displays, input, or flush markers. Flush preserves event order through publication; it does not acknowledge subscriber receipt.
+The existing output pump drains at most one queue capacity per batch and joins adjacent same-name stream events with `String::push_str`. It never waits to fill a batch or merges across stream-name changes, published messages, input, or flush markers. Flush preserves event order through publication; it does not acknowledge subscriber receipt.
 
 `input()` returns `Interrupted` when its execution is cancelled, including during shutdown. Cancellation is recorded before waking input, and applies while waiting for the stdin peer, sending the prompt, or awaiting its reply. A lost stdin peer instead returns `Closed`; an empty reply is a successful empty string. Input forbidden by `allow_stdin` or requested outside execution returns `Unavailable`. These errors do not depend on the timing of a separate language interrupt handler. A gateway's frontend disconnect is not necessarily a kernel-peer disconnect; that policy remains with the gateway.
 

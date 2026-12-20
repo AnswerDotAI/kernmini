@@ -14,17 +14,15 @@ from kernmini import run_kernel
 
 
 class EchoShell:
-    def __init__(self):
-        self.stream = None
-
-    def set_stream_sender(self, sender): self.stream = sender
+    def __init__(self): self.kernel = None
+    def bind_kernel(self, kernel): self.kernel = kernel
 
     def kernel_info(self):
         return dict(implementation="echo", implementation_version="0.1", banner="echo",
             language_info=dict(name="echo", version="0.1", mimetype="text/plain", file_extension=".txt"))
 
     async def execute(self, code, **kwargs):
-        if self.stream: self.stream("stdout", f"echo: {code}\n")
+        if self.kernel: self.kernel.stream("stdout", f"echo: {code}\n")
         return dict(result={"text/plain": code.upper()})
 
 
@@ -35,7 +33,7 @@ run_kernel(sys.argv[-1], EchoShell, own_process_group=True)
 
 A shell runs synchronous user code inside `with kernmini.user_code():`. An interrupt raises `KeyboardInterrupt` inside the block. Outside it, an interrupt cancels the execution's task at its next `await`.
 
-Rust language implementations use the `Language` and `LanguageSession` traits directly. A session with no subshells is a `Language` by itself. `run_kernel_blocking` serves one from a program with no Tokio runtime. `ExecutionContext` provides stream, display, stdin, interrupt, and subshell routing without exposing Jupyter transport details. kernmini keeps each session's execution count, and the context gives each execution its count.
+Rust language implementations use the `Language` and `LanguageSession` traits directly. A session with no subshells is a `Language` by itself. `run_kernel_blocking` serves one from a program with no Tokio runtime. `ExecutionContext` provides stream, message, stdin, interrupt, and subshell routing without exposing Jupyter transport details. kernmini keeps each session's execution count, and the context gives each execution its count.
 
 A language can also implement kernmini's kernel operations: execute requests that ask for tool schemas, a tool call or expression values without sending source code. [DEV.md](DEV.md#kernel-operations) specifies them.
 
