@@ -1,5 +1,6 @@
-import asyncio, contextvars, inspect
+import asyncio, contextvars
 from contextlib import contextmanager, nullcontext
+from fastcore.aio import maybe_await
 from ._concur import _subshell, sidecar, subshell
 
 __all__ = ["user_code"]
@@ -84,45 +85,35 @@ def bind_shell(target):
     if hasattr(target, 'bind_kernel'): target.bind_kernel(NativeKernel(target))
 
 
-async def create_shell(factory):
-    target = factory()
-    return await target if inspect.isawaitable(target) else target
+async def create_shell(factory): return await maybe_await(factory())
 
 
 async def execute(target, sink, code, **kwargs):
     "Run one Python execution with its task-local routing and capture context."
     token = _current.set(sink)
     subshell_token = _subshell.set(sink)
-    sink.started(asyncio.current_task())
-    try: return await target.execute(code, **kwargs)
+    try:
+        sink.started(asyncio.current_task())
+        return await target.execute(code, **kwargs)
     finally:
         _subshell.reset(subshell_token)
         _current.reset(token)
 
 
 async def request(target, method, content):
-    if not hasattr(target, method): return
-    result = getattr(target, method)(**content)
-    return await result if inspect.isawaitable(result) else result
+    if (fn := getattr(target, method, None)) is not None: return await maybe_await(fn(**content))
 
 
 async def shutdown(target):
-    if hasattr(target, "shutdown"):
-        result = target.shutdown()
-        if inspect.isawaitable(result): await result
+    if hasattr(target, "shutdown"): await maybe_await(target.shutdown())
 
 
-async def set_env(target, env):
-    result = target.set_env(env)
-    if inspect.isawaitable(result): await result
+async def set_env(target, env): await maybe_await(target.set_env(env))
 
 
 async def message(target, sink, msg_type, content, buffers):
     token = _current.set(sink)
     try:
-        context = target.output_context() if hasattr(target, "output_context") else nullcontext()
-        if hasattr(target, "message"):
-            with context:
-                result = target.message(msg_type, content, buffers)
-                if inspect.isawaitable(result): await result
+        if not hasattr(target, "message"): return
+        with getattr(target, "output_context", nullcontext)(): await maybe_await(target.message(msg_type, content, buffers))
     finally: _current.reset(token)

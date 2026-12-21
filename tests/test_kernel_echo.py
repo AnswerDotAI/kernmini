@@ -69,59 +69,40 @@ async def echo_kernel_story(kc, supported_features=None, binary=False):
 async def execution_queue_story(kc):
     qs = JmsgQueues(kc)
 
+    def watch(code, **metadata):
+        mid = kc.new_msg_id()
+        return mid, _watch(kc.reply(code, msg_id=mid, metadata=metadata, timeout=5), order)
+
     # Once the sleeper has emitted output it owns the execution lane; priority then overtakes normal.
-    sleeper_id = kc.new_msg_id()
-    sleeper = kc.run('sleep:0.2', msg_id=sleeper_id, timeout=5)
+    sleeper = kc.run('sleep:0.2', timeout=5)
     await _until_stream(sleeper, 'echo: sleep:0.2\n')
     order = []
-    normal_id, priority_id = kc.new_msg_id(), kc.new_msg_id()
-    normal = _watch(kc.reply('normal', msg_id=normal_id, timeout=5), order)
-    priority = _watch(kc.reply('priority', msg_id=priority_id, metadata=dict(priority=1), timeout=5), order)
+    normal_id, normal = watch('normal')
+    priority_id, priority = watch('priority', priority=1)
     async for _ in sleeper: pass
     await asyncio.gather(normal, priority)
     assert order == [priority_id, normal_id]
 
-    # A hold parks normal work, lets priority through, and completes on release.
-    order = []
-    held_id, normal_id, priority_id = (kc.new_msg_id() for _ in range(3))
-    held = _watch(kc.reply('', msg_id=held_id, metadata=dict(hold=True), timeout=5), order)
-    await _busy(qs, held_id)
-    normal = _watch(kc.reply('normal', msg_id=normal_id, timeout=5), order)
-    priority = _watch(kc.reply('priority', msg_id=priority_id, metadata=dict(priority=1), timeout=5), order)
-    assert (await priority)['content']['status'] == 'ok' and order == [priority_id]
-    assert (await kc.ctl.release(msg_id=held_id, timeout=5))['content']['found'] is True
-    held_reply, normal_reply = await asyncio.gather(held, normal)
-    assert [held_reply['content']['status'], normal_reply['content']['status']] == ['ok', 'ok']
-    assert order == [priority_id, held_id, normal_id]
-    assert (await kc.ctl.release(msg_id=held_id, timeout=5))['content']['found'] is False
-
-    # A priority barrier proves the normal tail reached the shell queue before control releases the hold as an error.
-    order = []
-    held_id, normal_id, barrier_id = (kc.new_msg_id() for _ in range(3))
-    held = _watch(kc.reply('', msg_id=held_id, metadata=dict(hold=True), timeout=5), order)
-    await _busy(qs, held_id)
-    normal = _watch(kc.reply('normal', msg_id=normal_id, timeout=5), order)
-    barrier = _watch(kc.reply('barrier', msg_id=barrier_id, metadata=dict(priority=1), timeout=5), order)
-    await barrier
-    await kc.ctl.release(msg_id=held_id, status='error', timeout=5)
-    held_reply, normal_reply = await asyncio.gather(held, normal)
-    assert (held_reply['content']['status'], held_reply['content']['ename']) == ('error', 'HoldError')
-    assert normal_reply['content']['status'] == 'aborted'
-    assert order == [barrier_id, held_id, normal_id]
-
-    # The same barrier makes interrupt ordering deterministic.
-    order = []
-    held_id, normal_id, barrier_id = (kc.new_msg_id() for _ in range(3))
-    held = _watch(kc.reply('', msg_id=held_id, metadata=dict(hold=True), timeout=5), order)
-    await _busy(qs, held_id)
-    normal = _watch(kc.reply('normal', msg_id=normal_id, timeout=5), order)
-    barrier = _watch(kc.reply('barrier', msg_id=barrier_id, metadata=dict(priority=1), timeout=5), order)
-    await barrier
-    await kc.interrupt(timeout=5)
-    held_reply, normal_reply = await asyncio.gather(held, normal)
-    assert (held_reply['content']['status'], held_reply['content']['ename']) == ('error', 'KeyboardInterrupt')
-    assert normal_reply['content']['status'] == 'aborted'
-    assert order == [barrier_id, held_id, normal_id]
+    # A priority reply proves the normal tail reached the shell queue before control releases the hold.
+    for error in (None, 'HoldError', 'KeyboardInterrupt'):
+        order = []
+        held_id, held = watch('', hold=True)
+        await _busy(qs, held_id)
+        normal_id, normal = watch('normal')
+        priority_id, priority = watch('priority', priority=1)
+        assert (await priority)['content']['status'] == 'ok' and order == [priority_id]
+        if error == 'KeyboardInterrupt': await kc.interrupt(timeout=5)
+        else:
+            release = await kc.ctl.release(msg_id=held_id, status='error' if error else 'ok', timeout=5)
+            assert release['content']['found'] is True
+        held_reply, normal_reply = await asyncio.gather(held, normal)
+        assert order == [priority_id, held_id, normal_id]
+        if error:
+            assert (held_reply['content']['status'], held_reply['content']['ename']) == ('error', error)
+            assert normal_reply['content']['status'] == 'aborted'
+        else:
+            assert held_reply['content']['status'] == normal_reply['content']['status'] == 'ok'
+            assert (await kc.ctl.release(msg_id=held_id, timeout=5))['content']['found'] is False
 
 
 @pytest.mark.asyncio

@@ -1,12 +1,15 @@
 """Run any Python shell object as a Jupyter kernel over a Rust ZMTP transport and wire-protocol engine.
 
-Supply a `shell_factory` whose instance implements `execute` (plus optional `complete`, `inspect`, `is_complete`, `history`, and `comm_*` methods) and hand it to `run_kernel`. If `loop_factory` is omitted, `kernmini` uses `loopmini.new_event_loop` when installed and falls back to `asyncio.new_event_loop`.
+Supply a `shell_factory` whose instance implements `kernel_info` and async `execute` (plus optional `complete`, `inspect`, `is_complete`, `history`, and `comm_*` methods) and hand it to `run_kernel`. If `loop_factory` is omitted, `kernmini` uses `loopmini.new_event_loop` when installed and falls back to `asyncio.new_event_loop`.
 
 ```python
 class EchoShell:
     def __init__(self): self.kernel = None
     def bind_kernel(self, kernel): self.kernel = kernel
-    def execute(self, code, **kw): self.kernel.stream("stdout", code)
+    def kernel_info(self): return dict(implementation="echo", language_info=dict(name="echo", version="1"))
+    async def execute(self, code, **kwargs):
+        self.kernel.stream("stdout", code)
+        return {}
 
 run_kernel(connection_file, EchoShell)
 ```
