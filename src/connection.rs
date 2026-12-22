@@ -50,9 +50,7 @@ fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut file = opts.open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
+    opts.open(path)?.write_all(bytes)
 }
 
 /// RAII handle for a Jupyter connection file on disk; removes the file on drop.
