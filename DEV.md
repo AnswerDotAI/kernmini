@@ -40,7 +40,7 @@ The Python boundary maps interruption to `KeyboardInterrupt`, timeouts to `Timeo
 
 Ordinary adapter request failures produce an error reply and idle rather than silently ending the shell. A closed language service is fatal and reaches the kernel runner. Listener, shell-task, interrupt-handler, and output-pump failures also reach their owner. A client's failed reply connection does not terminate the kernel. Output submission still means enqueueing, not subscriber acknowledgement.
 
-Each shell session is driven by one scheduler object which owns its queue, active execution, hold, and interruption state. Shared transport and language handles live in its services object. Output from executions and comm handlers uses the same event pump, so stream, display, buffer, flush, and parent-routing behavior cannot diverge between the two paths.
+Each shell session is driven by one scheduler object which owns its queue, active execution, hold, and interruption state. Shared transport and language handles live in its services object. `Shells` owns every running session, routes shell requests to them and answers control requests. Output from executions and comm handlers uses the same event pump, so stream, display, buffer, flush, and parent-routing behavior cannot diverge between the two paths.
 
 An execute receives an `ExecutionContext`. It emits streams, publishes Jupyter messages (including display updates and clears), requests stdin, observes or registers for interruption, and opens subshell routes. The engine converts these events into correctly parented Jupyter messages.
 
@@ -67,7 +67,7 @@ The adapter uses optional capabilities when present:
 
 - `bind_kernel(kernel)` provides the kernel proxy with `stream(name, text)`, `request_input(prompt, password=False)`, `iopub.send(msg_type, content=..., metadata=..., ident=..., buffers=...)`, `current_metadata()`, `current_parent()` / `get_parent()`, `subshell()`, `sidecar()`, and `comm_manager` (forwarded from the shell).
 - `output_context()` wraps output from comm handlers.
-- `complete`, `inspect`, `is_complete`, and `history` provide language services. They may be synchronous or awaitable; omitted services use the same default replies as Rust sessions.
+- `complete` and `inspect` run on Tokio blocking workers so they can answer while a cell occupies the session's event loop. Use synchronous handlers for this. If a handler returns an awaitable, kernmini awaits it on the session loop. `is_complete` and `history` run on that loop. Omitted services use the same default replies as Rust sessions.
 - `debug_request` and a `debugger.event_callback` provide language-specific DAP integration; `kernmini._native.DapClient` is the optional shared transport.
 - `comm_info` and `message` provide the language's comm manager and incoming comm dispatch. Both may be synchronous or awaitable. Kernmini knows nothing about IPython or ipymini comm objects.
 - `interrupt()` is a synchronous native-language interrupt hook, called on a thread of its own instead of cancelling Python execution. It must be thread-safe and return promptly; it should signal the interpreter, not queue behind its execution.
@@ -86,7 +86,7 @@ await worker.shutdown()
 
 The factory and callbacks run on one dedicated thread; shutdown releases the worker's interpreter reference on that thread. `name=` names the thread; `stack_size=` is in bytes and defaults to the OS thread default. Each callback carries its caller's contextvars, so stream, display and stdin callbacks retain the active execution's routing. Callbacks are synchronous; cancelling the awaiting task does not stop an in-progress native call. A shell's `shutdown()` should explicitly free native resources through `worker.call(...)`, then await `worker.shutdown()`.
 
-The parent shell runs on a persistent asyncio loop in the Python main thread. Child shells run on supervised OS threads with their own persistent loops created by the same factory. Both use the same loop lifecycle: the loop is current while the session runs, and shutdown closes it through `asyncio.Runner`. Kernmini's multi-thread Tokio runtime independently drives transport, queues, output, control, and interrupt futures, so synchronous Python cannot block the engine.
+The parent shell runs on the main thread. All child shells share one persistent asyncio loop on a second thread. Their tasks can share loop-bound clients across sessions and overlap at `await` points. Synchronous code blocks its loop until it returns or yields. Session queues, output contexts and interruption state remain separate. Tokio drives the protocol independently.
 
 A `SystemExit` raised inside a task leaves the loop rather than the task, so `kernmini._bridge.run_loop` drives every loop and re-enters it: user code cannot end the kernel.
 
@@ -94,7 +94,7 @@ A `SystemExit` raised inside a task leaves the loop rather than the task, so `ke
 
 A shell runs synchronous user code inside `with kernmini.user_code():`, as ipymini does around `run_cell` and its kernel operations. Without an `interrupt()` hook, kernmini delivers each interrupt request in one of three ways:
 
-- Code inside `user_code()` gets `KeyboardInterrupt`. On the main thread, kernmini sends SIGINT. Its SIGINT handler raises the exception. SIGINT also ends a blocking system call such as `time.sleep`. On a subshell's thread, kernmini injects the exception with `PyThreadState_SetAsyncExc`.
+- Code inside `user_code()` gets `KeyboardInterrupt`. On the main thread, kernmini sends SIGINT. Its SIGINT handler raises the exception. SIGINT also ends a blocking system call such as `time.sleep`. On the shared child thread, kernmini injects the exception with `PyThreadState_SetAsyncExc`.
 - An interrupt that arrives before the block starts raises `KeyboardInterrupt` as the block is entered.
 - Outside `user_code()`, kernmini cancels the execution's task when its event loop next runs. The task gets `CancelledError` at its next `await`.
 
@@ -102,7 +102,7 @@ Every request is delivered. A second interrupt reaches code that caught the firs
 
 ## Execution and concurrency
 
-Each language session owns a serial execute queue. Completion, inspection, history, debugging, comms, and control requests remain responsive while a cell runs.
+Each language session owns a serial execute queue. Non-execute requests can pass a running cell. Python handlers on the session loop must wait for synchronous code to yield. Native code holding the GIL also delays Python handlers on other threads.
 
 Each session has one execution count, which the shell scheduler keeps. It starts at 1. An execute that stores history and isn't silent takes the count and advances it. Every other execute, and every reply that reports a count, uses the count unchanged. This is IPython's numbering. A language reads the count of its execution from `ExecutionContext::execution_count`, for its own `execute_result` messages and history. The Python adapter passes it to `execute` as `execution_count`, and ipymini sets IPython's counter from it.
 
@@ -113,9 +113,9 @@ Two execute metadata extensions are supported:
 
 `KERNMINI_HOLD_TIMEOUT` is the hold backstop in seconds and defaults to 3600.
 
-An explicit `subshell_id` on a shell request creates that named subshell when missing, then routes the request there. `create_subshell_request` also accepts an optional `subshell_id`; a supplied ID makes explicit creation idempotent. Python code can use `kernmini.subshell()` to route later requests from its client session through a temporary child, or `kernmini.sidecar()` to route through the persistent named `sidecar` subshell.
+An explicit `subshell_id` on a shell request creates that named subshell when missing, then routes the request there. `create_subshell_request` also accepts an optional `subshell_id`; a supplied ID makes explicit creation idempotent. Only the main shell can use `kernmini.subshell()` to route later requests from its client session through a temporary child, or `kernmini.sidecar()` to route through the persistent named `sidecar` subshell.
 
-`delete_subshell_request` interrupts the subshell, then replies once its active execution has ended. Leaving `kernmini.subshell()` deletes its temporary subshell the same way, without the interrupt. The control channel keeps serving other requests while a deletion waits. Code that ignores the interrupt delays only its own deletion.
+`delete_subshell_request` interrupts the subshell, then replies once its active execution has ended. Leaving `kernmini.subshell()` deletes its temporary subshell the same way, without the interrupt. The router keeps serving other requests during session initialization and deletion. A blocking child can delay other children, including their teardown.
 
 Control `set_env_request` takes `{"env": {"KEY": "val" | null}}`, calls `LanguageSession::set_env`, and replies `set_env_reply` without emitting IOPub status; string values set variables and `null` unsets them. Languages that do not implement `set_env` return `ErrorKind::Unavailable`, which replies with `SetEnvNotSupported`.
 
@@ -159,7 +159,7 @@ On Unix, the Python wrapper may place a standalone kernel in its own process gro
 
 On Windows, `own_process_group` has no effect. Protocol shutdown and language cleanup still run, but kernmini does not monitor parent death or terminate descendant processes. Windows wheels are built for x64 and ARM64 on CPython 3.11–3.14; integration tests run on Linux.
 
-`LanguageSession::shutdown()` is the asynchronous language lifecycle boundary. Child Python sessions stop their loop and join their thread without blocking a Tokio worker. `Drop` only requests cleanup for exceptional paths.
+Each Python session runs its own `shutdown()` on its loop. Kernel shutdown signals all sessions before waiting for them: a child cannot tear down while its sibling is blocking their shared loop. The Python runner closes both loops through `asyncio.Runner` and joins the child thread.
 
 ## Tests
 

@@ -87,7 +87,7 @@ fn peer_finished(result: std::result::Result<Result<()>, JoinError>, channel: &s
 async fn router_peer(stream: TcpStream, session: Session, incoming: mpsc::Sender<Inbound>, peers: Option<RouterPeers>) -> Result<()> {
     let peer = Peer::router(stream).await?.with_max_frame(MAX_FRAME);
     let identity = Bytes::copy_from_slice(peer.identity().unwrap_or_default());
-    let (mut reader, mut writer) = peer.split();
+    let (mut reader, writer) = peer.split();
     let (send, mut outgoing) = mpsc::channel::<SendRequest>(128);
     let (closed, close_rx) = watch::channel(None);
     let reply = ReplySink { outgoing: send, closed: close_rx };
@@ -150,7 +150,7 @@ impl Iopub {
 
     async fn peer(&self, stream: TcpStream) -> Result<()> {
         let peer = Peer::xpublisher(stream).await?.with_max_frame(MAX_FRAME);
-        let (mut reader, mut writer) = peer.split();
+        let (mut reader, writer) = peer.split();
         let (send, mut outgoing) = mpsc::channel::<Vec<Bytes>>(self.capacity);
         self.peers.lock().await.push(send);
         loop {
@@ -163,7 +163,6 @@ impl Iopub {
                         writer.send(self.session.encode(&welcome)?).await?;
                     }
                     Incoming::Cancel(_) => {}
-                    Incoming::Ping(context) => writer.pong(&context).await?,
                     Incoming::Message(_) => return Err(Error::new(ErrorKind::Protocol, "unexpected message on IOPub peer")),
                 },
                 outgoing = outgoing.recv() => match outgoing {
@@ -182,11 +181,10 @@ pub async fn serve_heartbeat(listener: TcpListener) -> Result<()> {
             stream = listener.accept() => {
                 let (stream, _) = stream?;
                 connections.spawn(async move {
-                    let (mut reader, mut writer) = Peer::reply(stream).await?.with_max_frame(MAX_FRAME).split();
+                    let (mut reader, writer) = Peer::reply(stream).await?.with_max_frame(MAX_FRAME).split();
                     loop {
                         match reader.recv().await? {
                             Incoming::Message(message) => writer.send(message).await?,
-                            Incoming::Ping(context) => writer.pong(&context).await?,
                             Incoming::Subscribe(_) | Incoming::Cancel(_) => return Err(Error::new(ErrorKind::Protocol, "subscription command on heartbeat peer")),
                         }
                     }

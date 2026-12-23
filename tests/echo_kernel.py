@@ -23,7 +23,7 @@ class EchoShell:
         if code.startswith("sleep:"):
             import asyncio
             await asyncio.sleep(float(code[6:]))
-        if code == "boom": return dict(error=dict(ename="EchoError", evalue=code, traceback=[]))
+        if code == "boom": return dict(error=dict(ename="EchoError", evalue=None))
         if code == "bytes": return dict(result={"image/png": b"raw"})
         if code == "meta": return dict(result={"application/json": self.kernel.current_metadata()})
         if code.startswith("env:"): return dict(result={"text/plain": repr(os.environ.get(code[4:]))})
