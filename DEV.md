@@ -131,7 +131,7 @@ An operation is an `execute_request` with empty `code`. Its `metadata` has one k
 
 Clients send operations with `store_history: false`, `silent: false` and `stop_on_error: false`. An operation then doesn't advance the execution count. A failed operation doesn't abort queued cells.
 
-A language lists the operations it implements in `LanguageSession::supported_features()`, which returns none by default. Kernmini reports them in `kernel_info_reply`'s `supported_features`, together with its own `kernel subshells` and `debugger` entries. A Python shell returns the list as `supported_features` in its `kernel_info()` dict. Clients send an operation only to a kernel that lists it.
+A language lists the operations it implements in `KernelInfo::supported_features`. Kernmini reports them in `kernel_info_reply`'s `supported_features`, together with its own `kernel subshells` and `debugger` entries. A Python shell returns the list as `supported_features` in its `kernel_info()` dict. Clients send an operation only to a kernel that lists it.
 
 Each operation publishes its result on IOPub:
 

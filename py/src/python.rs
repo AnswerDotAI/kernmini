@@ -14,7 +14,6 @@ use std::collections::HashMap;
 use std::mem;
 use std::path::PathBuf;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::thread;
 use std::thread::JoinHandle;
@@ -100,7 +99,6 @@ struct Delivery { hook: bool, task: Py<PyAny>, interrupts: Interrupts }
 impl Delivery {
     /// Handles one interrupt request on the engine's thread. The engine must never wait for the GIL. A separate thread does the work that needs it.
     fn request(self: &Arc<Self>) -> Result<()> {
-        self.interrupts.interrupted.store(true, AtomicOrdering::Release);
         if !self.hook {
             let main = {
                 let mut code = lock(&self.interrupts.code);
@@ -161,7 +159,7 @@ impl DeferredCancel {
 
 /// What an execution's sink needs to deliver its interrupts.
 #[derive(Clone)]
-struct Interrupts { target: Arc<Py<PyAny>>, locals: TaskLocals, code: SharedUserCode, interrupted: Arc<AtomicBool> }
+struct Interrupts { target: Arc<Py<PyAny>>, locals: TaskLocals, code: SharedUserCode }
 
 #[pyclass]
 struct ExecutionSink { context: ExecutionContext, interrupts: Option<Interrupts> }
@@ -371,13 +369,9 @@ impl LanguageSession for PyLanguageSession {
             let value = py_to_json(py, self.target.call_method0(py, "kernel_info")?.bind(py))?;
             Ok(KernelInfo { implementation: value["implementation"].as_str().unwrap_or("python").to_owned(),
                 implementation_version: value["implementation_version"].as_str().unwrap_or("0").to_owned(),
+                supported_features: serde_json::from_value(value["supported_features"].clone()).unwrap_or_default(),
                 banner: value["banner"].as_str().unwrap_or("").to_owned(), language_info: value.get("language_info").cloned().unwrap_or_else(|| json!({})) })
         })
-    }
-
-    fn supported_features(&self) -> Vec<String> {
-        attach_blocking(|py| py_to_json(py, self.target.call_method0(py, "kernel_info")?.bind(py))).ok()
-            .and_then(|value| serde_json::from_value(value["supported_features"].clone()).ok()).unwrap_or_default()
     }
 
     fn supports_debugger(&self) -> bool { attach_blocking(|py| self.target.bind(py).hasattr("debug_request")).unwrap_or(false) }
@@ -400,8 +394,7 @@ impl LanguageSession for PyLanguageSession {
     }
 
     async fn execute(&self, request: ExecuteRequest, context: ExecutionContext) -> Result<ExecuteOutcome> {
-        let interrupted = Arc::new(AtomicBool::new(false));
-        let interrupts = Interrupts { target: self.target.clone(), locals: self.locals.clone(), code: self.code.clone(), interrupted: interrupted.clone() };
+        let interrupts = Interrupts { target: self.target.clone(), locals: self.locals.clone(), code: self.code.clone() };
         let (target, locals, sink_context) = (self.target.clone(), self.locals.clone(), context.clone());
         let future = attach(move |py| {
             let kwargs = PyDict::new(py);
@@ -417,7 +410,7 @@ impl LanguageSession for PyLanguageSession {
         }).await?;
 
         let result = future.await;
-        let interrupted = interrupted.load(AtomicOrdering::Acquire);
+        let interrupted = context.interrupted();
         // An interrupt cancels a task that waits at an `await`. The shell needn't catch the `CancelledError`, or a `KeyboardInterrupt`.
         let value = attach(move |py| match result {
             Err(error) if interrupted && (error.is_instance_of::<CancelledError>(py) || error.is_instance_of::<PyKeyboardInterrupt>(py)) => Ok(None),

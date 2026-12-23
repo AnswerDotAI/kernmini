@@ -6,7 +6,7 @@ import pytest
 from conkernelclient import JmsgQueues, run_kernel
 from jupywire.ops import parent_id
 
-from test_kernel_echo import _one, _pubs, _run, _until_stream
+from test_kernel_echo import _busy, _one, _pubs, _run, _until_stream
 
 
 IPYTHON_ARGV = [sys.executable, __file__, '{connection_file}']
@@ -62,6 +62,7 @@ async def test_ipython_story():
         assert created['content'] == again['content'] == dict(status='ok', subshell_id=child)
         assert (await kc.ctl.delete_subshell(subshell_id=child, timeout=5))['content']['status'] == 'ok'
         assert (await kc.ctl.list_subshell(timeout=5))['content']['subshell_id'] == []
+        assert (await kc.ctl.delete_subshell(subshell_id='', timeout=5))['content']['status'] == 'error'
 
         caller = kc.run("import asyncio\nfrom ipymini import sidecar\nloop = asyncio.get_running_loop()\ngate2 = asyncio.Event()\nwith sidecar():\n"
             "    print('sidecar ready', flush=True)\n    await asyncio.wait_for(gate2.wait(), 5)", timeout=10)
@@ -111,7 +112,11 @@ async def test_ipython_story():
         for marker, code in [('waiting', 'await asyncio.sleep(60)'), ('spinning', 'while True: pass')]:
             running = kc.run(f"print('{marker}', flush=True)\n{code}", timeout=10)
             running_msgs = await _until_stream(running, f'{marker}\n')
+            mid = kc.new_msg_id()
+            complete = asyncio.ensure_future(kc.shell_request('complete_request', code='x.rea', cursor_pos=5, msg_id=mid, timeout=5))
+            await _busy(qs, mid)
             assert (await kc.interrupt(timeout=5))['content']['status'] == 'ok'
+            assert (await complete)['content']['status'] == 'ok'
             running_msgs += [m async for m in running]
             interrupted = _one(running_msgs, 'execute_reply')['content']
             assert (interrupted['status'], interrupted['ename']) == ('error', 'KeyboardInterrupt')

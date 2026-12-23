@@ -15,8 +15,8 @@ struct StdinLanguage;
 #[async_trait]
 impl LanguageSession for StdinLanguage {
     fn kernel_info(&self) -> Result<KernelInfo> {
-        Ok(KernelInfo { implementation: "stdin-test".into(), implementation_version: "0.1".into(), banner: String::new(), language_info: json!({"name": "test"})
-        })
+        Ok(KernelInfo { implementation: "stdin-test".into(), implementation_version: "0.1".into(), supported_features: vec![], banner: String::new(),
+            language_info: json!({"name": "test"}) })
     }
 
     async fn execute(&self, request: ExecuteRequest, context: ExecutionContext) -> Result<ExecuteOutcome> {
