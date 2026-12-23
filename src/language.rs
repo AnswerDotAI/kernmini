@@ -1,6 +1,7 @@
 use crate::{Error, ErrorKind, Result};
 use async_trait::async_trait;
 use mpsc::UnboundedSender;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,10 +28,26 @@ pub struct LanguageMessage { pub msg_type: String, pub content: Value, pub buffe
 
 pub type DebugEventSender = Arc<dyn Fn(Value) + Send + Sync>;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(from = "Value")]
 pub struct LanguageError { pub ename: String, pub evalue: String, pub traceback: Vec<String> }
 
-#[derive(Clone, Debug)]
+impl LanguageError {
+    /// An error without a traceback.
+    pub fn new(ename: impl Into<String>, evalue: impl ToString) -> Self { Self { ename: ename.into(), evalue: evalue.to_string(), traceback: vec![] } }
+}
+
+/// Fields that are missing, null or of another type take a default.
+impl From<Value> for LanguageError {
+    fn from(error: Value) -> Self {
+        let traceback = error["traceback"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+        Self { traceback, ..Self::new(error["ename"].as_str().unwrap_or("Error"), error["evalue"].as_str().unwrap_or("")) }
+    }
+}
+
+/// Fields missing from serialized data take their defaults.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
 pub struct ExecuteOutcome {
     pub result: Option<Value>, pub result_metadata: Value, pub error: Option<LanguageError>, pub user_expressions: Value, pub payload: Value
 }

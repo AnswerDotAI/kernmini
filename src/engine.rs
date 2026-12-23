@@ -1,24 +1,26 @@
 use crate::Result;
 use crate::language::{
-    CompleteRequest, ContextMessage, ExecuteRequest, ExecutionContext, ExecutionInterrupt, InspectRequest, Language, LanguageEvent, LanguageMessage,
-    LanguageSession, SessionCommand,
+    CompleteRequest, ContextMessage, ExecuteRequest, ExecutionContext, ExecutionInterrupt, InspectRequest, Language, LanguageError, LanguageEvent,
+    LanguageMessage, LanguageSession, SessionCommand, reply_defaults,
 };
-use crate::transport::{Inbound, Iopub, ReplySink, RouterPeers, serve_heartbeat, serve_router};
+use crate::transport::{Inbound, Iopub, RouterPeers, serve_heartbeat, serve_router};
 use crate::wire::{Message, Session};
 use crate::{ConnectionInfo, Error, ErrorKind};
 use bytes::Bytes;
 use mpsc::UnboundedSender;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use std::future::{Future, poll_fn};
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
-use std::{env, future};
+use std::{env, future, mem};
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, Notify, mpsc, oneshot};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time;
 use tokio::time::Instant;
@@ -51,23 +53,6 @@ impl KernelConfig {
         Self { iopub_capacity, hold_timeout: Duration::from_secs_f64(hold_seconds) }
     }
 }
-
-async fn send_iopub(iopub: &Iopub, session: &Session, parent: &Message, msg_type: &str, content: Value) -> Result<()> {
-    iopub.publish(session.message(msg_type, content, Some(parent))).await
-}
-
-async fn send_reply(reply: &ReplySink, session: &Session, request: &Message, msg_type: &str, content: Value) -> Result<()> {
-    if let Err(error) = reply.send(session.encode(&session.reply(request, msg_type, content))?).await {
-        if error.kind() != ErrorKind::Closed { eprintln!("reply to disconnected client failed: {error}"); }
-    }
-    Ok(())
-}
-
-async fn status(iopub: &Iopub, session: &Session, parent: &Message, state: &str) -> Result<()> {
-    send_iopub(iopub, session, parent, "status", json!({"execution_state": state})).await
-}
-
-fn event_channel(capacity: usize) -> (mpsc::Sender<ContextMessage>, mpsc::Receiver<ContextMessage>) { mpsc::channel(capacity) }
 
 #[derive(Clone)]
 struct Stdin { peers: RouterPeers, pending: Arc<Mutex<HashMap<String, PendingInput>>>, session: Session }
@@ -122,44 +107,116 @@ impl Stdin {
 }
 
 #[derive(Clone)]
-struct ShellServices<L> { language: L, shared: KernelServices }
+struct KernelServices {
+    iopub: Iopub, stdin: Stdin, session: Session, connection: Arc<Value>, supports_subshells: bool, config: KernelConfig,
+    subshells: UnboundedSender<SessionCommand>, failures: UnboundedSender<Error>
+}
 
 impl KernelServices {
+    async fn publish(&self, parent: &Message, msg_type: &str, content: Value) -> Result<()> {
+        self.iopub.publish(self.session.message(msg_type, content, Some(parent))).await
+    }
+
+    async fn status(&self, parent: &Message, state: &str) -> Result<()> { self.publish(parent, "status", json!({"execution_state": state})).await }
+
+    /// Replies to `inbound`. The request's message type names the reply's.
+    async fn reply(&self, inbound: &Inbound, content: Value) -> Result<()> {
+        let request = &inbound.message;
+        let reply = self.session.reply(request, &request.msg_type().replace("_request", "_reply"), content);
+        if let Err(error) = inbound.reply.send(self.session.encode(&reply)?).await && error.kind() != ErrorKind::Closed {
+            eprintln!("reply to disconnected client failed: {error}");
+        }
+        Ok(())
+    }
+
+    /// Replies to `inbound` with `error` and the other fields its message type requires. An execution's error also goes to IOPub.
+    async fn reply_error(&self, inbound: &Inbound, execution_count: u64, error: LanguageError) -> Result<()> {
+        let request = &inbound.message;
+        let error = json!({"ename": error.ename, "evalue": error.evalue, "traceback": error.traceback});
+        let mut content = match request.msg_type() {
+            "execute_request" => {
+                self.publish(request, "error", error.clone()).await?;
+                json!({"execution_count": execution_count, "user_expressions": {}, "payload": []})
+            }
+            "complete_request" => reply_defaults::complete(0),
+            "inspect_request" => reply_defaults::inspect(),
+            "history_request" => reply_defaults::history(),
+            _ => json!({}),
+        };
+        content["status"] = json!("error");
+        if let (Value::Object(content), Value::Object(error)) = (&mut content, error) { content.extend(error); }
+        self.reply(inbound, content).await
+    }
+
+    /// Answers a request that never reaches the language.
+    async fn reject(&self, inbound: &Inbound, execution_count: u64, error: LanguageError) -> Result<()> {
+        let request = &inbound.message;
+        if !request.msg_type().ends_with("_request") { return Ok(()); }
+        self.status(request, "busy").await?;
+        self.reply_error(inbound, execution_count, error).await?;
+        self.status(request, "idle").await
+    }
+
+    /// Ends a request that failed after its busy status.
+    async fn report_failure(&self, inbound: &Inbound, execution_count: u64, error: &Error) -> Result<()> {
+        let request = &inbound.message;
+        if request.msg_type().ends_with("_request") {
+            let ename = if error.kind() == ErrorKind::Interrupted { "KeyboardInterrupt" } else { "KernelError" };
+            self.reply_error(inbound, execution_count, LanguageError::new(ename, error)).await?;
+        } else { eprintln!("{} failed: {error}", request.msg_type()); }
+        self.status(request, "idle").await
+    }
+
+    /// Reports an execution as busy, then publishes its input unless it's silent.
+    async fn start_execution(&self, request: &Message, execute: &ExecuteRequest, execution_count: u64) -> Result<()> {
+        self.status(request, "busy").await?;
+        if !execute.silent { self.publish(request, "execute_input", json!({"code": execute.code, "execution_count": execution_count})).await?; }
+        Ok(())
+    }
+
+    async fn publish_event(&self, request: &Message, event: LanguageEvent) -> Result<()> {
+        match event {
+            LanguageEvent::Stream { name, text } => self.publish(request, "stream", json!({"name": name, "text": text})).await,
+            LanguageEvent::Message { msg_type, content, metadata, identity, buffers } => {
+                let mut message = self.session.message(&msg_type, content, Some(request));
+                message.metadata = metadata.as_object().cloned().unwrap_or_default();
+                message.identities.extend(identity.map(Bytes::from));
+                message.buffers = buffers.into_iter().map(Bytes::from).collect();
+                self.iopub.publish(message).await
+            }
+        }
+    }
+
+    /// The context for messages with parent `request`. An execution passes its client's `identity`, which lets it use stdin and subshells.
     fn output_context(
         &self, request: &Message, identity: Option<Bytes>, silent: bool, interrupt: ExecutionInterrupt, execution_count: u64) -> ExecutionContext {
-        let (events, mut output) = event_channel(self.config.iopub_capacity);
-        let execution = identity.is_some();
+        let capacity = self.config.iopub_capacity;
+        let (events, mut output) = mpsc::channel(capacity);
         let client_session = request.header.get("session").and_then(Value::as_str).unwrap_or("").to_owned();
-        let subshells = execution.then(|| (client_session, self.subshells.clone()));
+        let subshells = identity.is_some().then(|| (client_session, self.subshells.clone()));
         let parent = json!({
             "header": request.header, "parent_header": request.parent_header,
             "metadata": request.metadata, "content": request.content,
         });
-        let allow_stdin = execution && request.content.get("allow_stdin").and_then(Value::as_bool).unwrap_or(true);
+        let allow_stdin = identity.is_some() && request.content["allow_stdin"].as_bool().unwrap_or(true);
         let context = ExecutionContext::new(events, interrupt.clone(), subshells, parent, allow_stdin, execution_count);
-        let iopub = self.iopub.clone();
-        let session = self.session.clone();
-        let request = request.clone();
-        let stdin = identity.map(|identity| (self.stdin.clone(), identity));
-        let failures = self.failures.clone();
+        let (services, request) = (self.clone(), request.clone());
         tokio::spawn(async move {
             let pump = async {
                 let mut batch = vec![];
-                let capacity = output.max_capacity();
                 while output.recv_many(&mut batch, capacity).await != 0 {
                     let mut messages = batch.drain(..).peekable();
                     while let Some(mut message) = messages.next() {
                         if let ContextMessage::Event(LanguageEvent::Stream { name, text }) = &mut message {
-                            while matches!(messages.peek(), Some(ContextMessage::Event(LanguageEvent::Stream { name: next, .. })) if next == name) {
-                                if let Some(ContextMessage::Event(LanguageEvent::Stream { text: next, .. })) = messages.next() { text.push_str(&next); }
-                            }
+                            let same = |next: &ContextMessage| matches!(next, ContextMessage::Event(LanguageEvent::Stream { name: next, .. }) if next == name);
+                            while let Some(ContextMessage::Event(LanguageEvent::Stream { text: next, .. })) = messages.next_if(same) { text.push_str(&next); }
                         }
                         match message {
-                            ContextMessage::Event(event) => { publish_event(&iopub, &session, &request, event, silent).await?; }
+                            ContextMessage::Event(event) => { if !silent { services.publish_event(&request, event).await? } }
                             ContextMessage::Flush(complete) => { let _ = complete.send(()); }
                             ContextMessage::Input { prompt, password, complete } => {
-                                let result = if let Some((stdin, identity)) = &stdin {
-                                    stdin.request(identity, &request, prompt, password, &interrupt).await
+                                let result = if let Some(identity) = &identity {
+                                    services.stdin.request(identity, &request, prompt, password, &interrupt).await
                                 } else { Err(Error::new(ErrorKind::Unavailable, "input is unavailable outside execution")) };
                                 let _ = complete.send(result);
                             }
@@ -169,28 +226,46 @@ impl KernelServices {
                 Ok::<_, Error>(())
             };
             tokio::select! {
-                result = pump => if let Err(error) = result { let _ = failures.send(error); },
-                _ = failures.closed() => {},
+                result = pump => if let Err(error) = result { let _ = services.failures.send(error); },
+                _ = services.failures.closed() => {},
             }
         });
         context
     }
+
+    /// Queue requests immediately. A child factory may run on a loop occupied by a sibling that the router needs to interrupt.
+    fn spawn_shell<S: LanguageSession>(&self, start: impl Future<Output = Result<S>> + Send + 'static) -> ShellHandle {
+        let (incoming, mut requests) = mpsc::channel(256);
+        let (controls, shell_controls) = mpsc::channel(64);
+        let (started, ready) = watch::channel(None);
+        let shared = self.clone();
+        let task = tokio::spawn(async move {
+            let language = match start.await {
+                Ok(session) => session,
+                Err(error) => {
+                    requests.close();
+                    started.send_replace(Some(Err(error.clone())));
+                    while let Some(inbound) = requests.recv().await { shared.reject(&inbound, 0, LanguageError::new("SubshellCreationError", &error)).await?; }
+                    return Ok(());
+                }
+            };
+            started.send_replace(Some(Ok(())));
+            let services = ShellServices { language, shared };
+            Shell { services, incoming: requests, controls: shell_controls, queue: BinaryHeap::new(), order: 0, held: None, active: None, stopping: false,
+                execution_count: 0 }.run().await
+        });
+        ShellHandle { incoming, controls, task, ready }
+    }
+
+    /// Reply once a session starts or ends, without blocking the router.
+    fn background(&self, fut: impl Future<Output = Result<()>> + Send + 'static) {
+        let failures = self.failures.clone();
+        tokio::spawn(async move { if let Err(error) = fut.await { let _ = failures.send(error); } });
+    }
 }
 
-async fn publish_event(iopub: &Iopub, session: &Session, request: &Message, event: LanguageEvent, silent: bool) -> Result<()> {
-    match event {
-        LanguageEvent::Stream { name, text } if !silent => { send_iopub(iopub, session, request, "stream", json!({"name": name, "text": text})).await?; }
-        LanguageEvent::Message { msg_type, content, metadata, identity, buffers } if !silent => {
-            let mut message = session.message(&msg_type, content, Some(request));
-            message.metadata = metadata.as_object().cloned().unwrap_or_default();
-            if let Some(identity) = identity { message.identities.push(Bytes::from(identity)) }
-            message.buffers = buffers.into_iter().map(Bytes::from).collect();
-            iopub.publish(message).await?;
-        }
-        _ => {}
-    }
-    Ok(())
-}
+#[derive(Clone)]
+struct ShellServices<L> { language: L, shared: KernelServices }
 
 fn missing_fields(request: &Message) -> Vec<&'static str> {
     let required: &[&str] = match request.msg_type() {
@@ -200,89 +275,11 @@ fn missing_fields(request: &Message) -> Vec<&'static str> {
     required.iter().copied().filter(|key| request.content.get(*key).is_none()).collect()
 }
 
-async fn reply_missing(execution_count: u64, iopub: &Iopub, session: &Session, request: &Message, reply: &ReplySink, missing: &[&str]) -> Result<()> {
-    let content = error_content(request, execution_count, "MissingField", format!("missing required fields: {}", missing.join(", ")));
-    reply_error(iopub, session, request, reply, content).await
-}
-
-async fn reply_error(iopub: &Iopub, session: &Session, request: &Message, reply: &ReplySink, content: Value) -> Result<()> {
-    if request.msg_type() == "execute_request" {
-        status(iopub, session, request, "busy").await?;
-        send_iopub(iopub, session, request, "error", content.clone()).await?;
-    }
-    let reply_type = request.msg_type().replace("_request", "_reply");
-    send_reply(reply, session, request, &reply_type, content).await?;
-    if request.msg_type() == "execute_request" { status(iopub, session, request, "idle").await?; }
-    Ok(())
-}
-
-fn error_content(request: &Message, execution_count: u64, ename: &str, evalue: String) -> Value {
-    let mut content = json!({"status": "error", "ename": ename, "evalue": evalue, "traceback": []});
-    if request.msg_type() == "execute_request" {
-        content["execution_count"] = json!(execution_count);
-        content["user_expressions"] = json!({});
-        content["payload"] = json!([]);
-    } else if request.msg_type() == "complete_request" {
-        content["matches"] = json!([]);
-        content["cursor_start"] = json!(0);
-        content["cursor_end"] = json!(0);
-        content["metadata"] = json!({});
-    } else if request.msg_type() == "inspect_request" {
-        content["found"] = json!(false);
-        content["data"] = json!({});
-        content["metadata"] = json!({});
-    } else if request.msg_type() == "history_request" { content["history"] = json!([]); }
-    else if request.msg_type() == "is_complete_request" { content["indent"] = json!(""); }
-    content
-}
-
 /// The execute request in `content`, with the protocol's defaults for missing fields.
 fn execute_request(content: &Value) -> ExecuteRequest {
-    ExecuteRequest { code: content.get("code").and_then(Value::as_str).unwrap_or("").to_owned(),
-        silent: content.get("silent").and_then(Value::as_bool).unwrap_or(false),
-        store_history: content.get("store_history").and_then(Value::as_bool).unwrap_or(true),
-        user_expressions: content.get("user_expressions").cloned().unwrap_or_else(|| json!({})),
-        allow_stdin: content.get("allow_stdin").and_then(Value::as_bool).unwrap_or(true) }
-}
-async fn execute(
-    services: &ShellServices<impl LanguageSession>, identity: Bytes, request: &Message, execute: ExecuteRequest, execution_count: u64,
-    interrupt: ExecutionInterrupt) -> Result<(Value, bool)> {
-    let language = &services.language;
-    let iopub = &services.shared.iopub;
-    let session = &services.shared.session;
-    status(iopub, session, request, "busy").await?;
-    if !execute.silent {
-        send_iopub(iopub, session, request, "execute_input", json!({"code": execute.code, "execution_count": execution_count})).await?;
-    }
-
-    let silent = execute.silent;
-    let output = services.shared.output_context(request, Some(identity), silent, interrupt, execution_count);
-    let outcome = language.execute(execute, output.clone()).await;
-    let flushed = output.flush().await;
-    let outcome = outcome?;
-    flushed?;
-
-    let failed = outcome.error.is_some();
-    let content = if let Some(error) = outcome.error {
-        let error = json!({"ename": error.ename, "evalue": error.evalue, "traceback": error.traceback});
-        send_iopub(iopub, session, request, "error", error.clone()).await?;
-        json!({
-            "status": "error", "execution_count": execution_count,
-            "ename": error["ename"], "evalue": error["evalue"], "traceback": error["traceback"],
-        })
-    } else {
-        if !silent && let Some(result) = outcome.result {
-            send_iopub(iopub, session, request, "execute_result", json!({
-                "execution_count": execution_count,
-                "data": result, "metadata": outcome.result_metadata,
-            })).await?;
-        }
-        json!({
-            "status": "ok", "execution_count": execution_count,
-            "user_expressions": outcome.user_expressions, "payload": outcome.payload,
-        })
-    };
-    Ok((content, failed))
+    ExecuteRequest { code: content["code"].as_str().unwrap_or("").to_owned(), silent: content["silent"].as_bool().unwrap_or(false),
+        store_history: content["store_history"].as_bool().unwrap_or(true),
+        user_expressions: content.get("user_expressions").cloned().unwrap_or_else(|| json!({})), allow_stdin: content["allow_stdin"].as_bool().unwrap_or(true) }
 }
 
 struct QueueItem { priority: f64, order: u64, inbound: Inbound }
@@ -310,14 +307,12 @@ async fn wait_execution(active: &mut Option<ActiveExecution>) -> Result<Executio
 enum ShellControl { Release { msg_id: String, status: String, complete: oneshot::Sender<bool> }, Interrupt, Stop }
 
 async fn handle_shell(services: &ShellServices<impl LanguageSession>, inbound: &Inbound, execution_count: u64) -> Result<bool> {
-    let Inbound { message: request, reply, .. } = inbound;
+    let request = &inbound.message;
     let ShellServices { language, shared } = services;
-    let (iopub, session) = (&shared.iopub, &shared.session);
     let msg_type = request.msg_type();
-    let respond = async |content| send_reply(reply, session, request, &msg_type.replace("_request", "_reply"), content).await;
     let code = || request.content["code"].as_str().unwrap_or("").to_owned();
     let cursor_pos = || request.content["cursor_pos"].as_u64().unwrap_or(0);
-    let busy = status(iopub, session, request, "busy");
+    let busy = shared.status(request, "busy");
     let content = match msg_type {
         "kernel_info_request" => {
             busy.await?;
@@ -356,84 +351,45 @@ async fn handle_shell(services: &ShellServices<impl LanguageSession>, inbound: &
                 "comm_info_request" => language.comm_info(request.content.clone()).await?, "connect_request" => shared.connection.as_ref().clone(),
                 _ if msg_type.ends_with("_request") => json!({"status": "ok"}), _ => return Ok(false)
             };
-            respond(content).await?;
+            shared.reply(inbound, content).await?;
             return Ok(msg_type == "shutdown_request");
         }
     };
-    respond(content).await?;
-    status(iopub, session, request, "idle").await?;
+    shared.reply(inbound, content).await?;
+    shared.status(request, "idle").await?;
     Ok(false)
 }
 
 async fn run_execution(
-    services: ShellServices<impl LanguageSession>, inbound: Inbound, execution: ExecuteRequest, execution_count: u64, interrupt: ExecutionInterrupt
+    services: ShellServices<impl LanguageSession>, inbound: Inbound, execute: ExecuteRequest, execution_count: u64, interrupt: ExecutionInterrupt
 ) -> Result<ExecutionDone> {
-    let request = inbound.message;
-    let stop_on_error = request.content.get("stop_on_error").and_then(Value::as_bool).unwrap_or(true);
-    let (content, failed) = match execute(&services, inbound.identity, &request, execution, execution_count, interrupt).await {
-        Ok(result) => result,
+    let ShellServices { language, shared } = services;
+    let request = &inbound.message;
+    let stop_on_error = request.content["stop_on_error"].as_bool().unwrap_or(true);
+    let silent = execute.silent;
+    shared.start_execution(request, &execute, execution_count).await?;
+    let output = shared.output_context(request, Some(inbound.identity.clone()), silent, interrupt, execution_count);
+    let outcome = language.execute(execute, output.clone()).await;
+    let flushed = output.flush().await;
+    let outcome = match outcome.and_then(|outcome| flushed.map(|_| outcome)) {
+        Ok(outcome) => outcome,
         Err(error) => {
-            report_failure(&services, &request, &inbound.reply, &error, execution_count).await?;
-            if error.kind() == ErrorKind::Closed { return Err(error); }
-            return Ok(ExecutionDone { failed: true, stop_on_error });
+            shared.report_failure(&inbound, execution_count, &error).await?;
+            return if error.kind() == ErrorKind::Closed { Err(error) } else { Ok(ExecutionDone { failed: true, stop_on_error }) };
         }
     };
-    send_reply(&inbound.reply, &services.shared.session, &request, "execute_reply", content).await?;
-    status(&services.shared.iopub, &services.shared.session, &request, "idle").await?;
-    Ok(ExecutionDone { failed, stop_on_error })
-}
-
-async fn report_failure(
-    services: &ShellServices<impl LanguageSession>, request: &Message, reply: &ReplySink, error: &Error, execution_count: u64) -> Result<()> {
-    let ename = if error.kind() == ErrorKind::Interrupted { "KeyboardInterrupt" } else { "KernelError" };
-    let content = error_content(request, execution_count, ename, error.to_string());
-    if request.msg_type() == "execute_request" { send_iopub(&services.shared.iopub, &services.shared.session, request, "error", content.clone()).await?; }
-    if request.msg_type().ends_with("_request") {
-        send_reply(reply, &services.shared.session, request, &request.msg_type().replace("_request", "_reply"), content).await?;
-    } else { eprintln!("{} failed: {error}", request.msg_type()); }
-    status(&services.shared.iopub, &services.shared.session, request, "idle").await
-}
-
-async fn abort_execute(execution_count: u64, iopub: &Iopub, session: &Session, inbound: Inbound) -> Result<()> {
-    let request = inbound.message;
-    status(iopub, session, &request, "busy").await?;
-    let content = json!({
-        "status": "aborted", "execution_count": execution_count,
-        "user_expressions": {}, "payload": [],
-    });
-    send_reply(&inbound.reply, session, &request, "execute_reply", content).await?;
-    status(iopub, session, &request, "idle").await
-}
-
-async fn begin_hold(execution_count: u64, iopub: &Iopub, session: &Session, item: &QueueItem) -> Result<()> {
-    let request = &item.inbound.message;
-    status(iopub, session, request, "busy").await?;
-    if !request.content.get("silent").and_then(Value::as_bool).unwrap_or(false) {
-        let code = request.content.get("code").and_then(Value::as_str).unwrap_or("");
-        send_iopub(iopub, session, request, "execute_input", json!({"code": code, "execution_count": execution_count})).await?;
+    let failed = outcome.error.is_some();
+    if let Some(error) = outcome.error { shared.reply_error(&inbound, execution_count, error).await?; } else {
+        if !silent && let Some(result) = outcome.result {
+            shared.publish(request, "execute_result", json!({"execution_count": execution_count, "data": result, "metadata": outcome.result_metadata})).await?;
+        }
+        shared.reply(&inbound, json!({
+            "status": "ok", "execution_count": execution_count,
+            "user_expressions": outcome.user_expressions, "payload": outcome.payload,
+        })).await?;
     }
-    Ok(())
-}
-
-async fn finish_hold(execution_count: u64, iopub: &Iopub, session: &Session, item: QueueItem, release_status: &str) -> Result<bool> {
-    let request = item.inbound.message;
-    let error = match release_status {
-        "error" => Some(json!({"ename": "HoldError", "evalue": "released with status error", "traceback": []})),
-        "interrupt" => Some(json!({"ename": "KeyboardInterrupt", "evalue": "", "traceback": []})),
-        "timeout" => Some(json!({"ename": "HoldTimeout", "evalue": "held execution timed out", "traceback": []})), _ => None
-    };
-    let failed = error.is_some();
-    let content = if let Some(error) = error {
-        send_iopub(iopub, session, &request, "error", error.clone()).await?;
-        json!({
-            "status": "error", "execution_count": execution_count,
-            "ename": error["ename"], "evalue": error["evalue"], "traceback": error["traceback"],
-            "user_expressions": {}, "payload": [],
-        })
-    } else { json!({"status": "ok", "execution_count": null, "user_expressions": {}, "payload": []}) };
-    send_reply(&item.inbound.reply, session, &request, "execute_reply", content).await?;
-    status(iopub, session, &request, "idle").await?;
-    Ok(failed)
+    shared.status(request, "idle").await?;
+    Ok(ExecutionDone { failed, stop_on_error })
 }
 
 struct Held { item: QueueItem, deadline: Instant }
@@ -475,33 +431,42 @@ impl<L: LanguageSession> Shell<L> {
 
     async fn abort_pending(&mut self) -> Result<()> {
         while let Ok(inbound) = self.incoming.try_recv() { self.enqueue(inbound) }
-        let mut keep = vec![];
-        while let Some(item) = self.queue.pop() {
-            if item.inbound.message.msg_type() == "execute_request" {
-                abort_execute(self.execution_count, &self.services.shared.iopub, &self.services.shared.session, item.inbound).await?;
-            } else { keep.push(item); }
+        let shared = &self.services.shared;
+        for item in mem::take(&mut self.queue).into_sorted_vec().into_iter().rev() {
+            let request = &item.inbound.message;
+            if request.msg_type() != "execute_request" { self.queue.push(item); continue; }
+            shared.status(request, "busy").await?;
+            shared.reply(&item.inbound, json!({"status": "aborted", "execution_count": self.execution_count, "user_expressions": {}, "payload": []})).await?;
+            shared.status(request, "idle").await?;
         }
-        self.queue.extend(keep);
         Ok(())
+    }
+
+    /// Answers the held execution, if there is one. True if `release_status` makes it a failure.
+    async fn finish_hold(&mut self, release_status: &str) -> Result<bool> {
+        let Some(Held { item, .. }) = self.held.take() else { return Ok(false) };
+        let (shared, inbound) = (&self.services.shared, &item.inbound);
+        let error = match release_status {
+            "error" => Some(("HoldError", "released with status error")), "interrupt" => Some(("KeyboardInterrupt", "")),
+            "timeout" => Some(("HoldTimeout", "held execution timed out")), _ => None
+        };
+        if let Some((ename, evalue)) = error { shared.reply_error(inbound, self.execution_count, LanguageError::new(ename, evalue)).await?; } else {
+            shared.reply(inbound, json!({"status": "ok", "execution_count": null, "user_expressions": {}, "payload": []})).await?;
+        }
+        shared.status(&inbound.message, "idle").await?;
+        Ok(error.is_some())
     }
 
     async fn apply_control(&mut self, control: ShellControl) -> Result<()> {
         match control {
-            ShellControl::Release { msg_id, status: release_status, complete } => {
+            ShellControl::Release { msg_id, status, complete } => {
                 let found = self.held.as_ref().is_some_and(|held| held.item.inbound.message.msg_id() == msg_id);
-                if found {
-                    let failed = finish_hold(
-                        self.execution_count, &self.services.shared.iopub, &self.services.shared.session, self.held.take().unwrap().item, &release_status)
-                    .await?;
-                    if failed { self.abort_pending().await? }
-                }
+                if found && self.finish_hold(&status).await? { self.abort_pending().await? }
                 let _ = complete.send(found);
             }
             ShellControl::Interrupt => {
                 if let Some(active) = &self.active { active.interrupt.request()?; }
-                if let Some(held) = self.held.take() {
-                    finish_hold(self.execution_count, &self.services.shared.iopub, &self.services.shared.session, held.item, "interrupt").await?;
-                }
+                self.finish_hold("interrupt").await?;
                 self.abort_pending().await?;
             }
             ShellControl::Stop => self.stopping = true,
@@ -516,16 +481,18 @@ impl<L: LanguageSession> Shell<L> {
     }
 
     async fn handle_item(&mut self, item: QueueItem) -> Result<bool> {
-        let Inbound { message: request, reply, .. } = &item.inbound;
+        let inbound = &item.inbound;
+        let request = &inbound.message;
         let execute = request.msg_type() == "execute_request";
         let missing = missing_fields(request);
         if !missing.is_empty() {
-            reply_missing(self.execution_count, &self.services.shared.iopub, &self.services.shared.session, request, reply, &missing).await?;
+            let error = LanguageError::new("MissingField", format!("missing required fields: {}", missing.join(", ")));
+            self.services.shared.reject(inbound, self.execution_count, error).await?;
             if execute { self.abort_pending().await? }
         } else if !execute {
             // A completion may need the interpreter thread occupied by the execution we're interrupting.
             let services = self.services.clone();
-            let mut pending = std::pin::pin!(handle_shell(&services, &item.inbound, self.execution_count));
+            let mut pending = std::pin::pin!(handle_shell(&services, inbound, self.execution_count));
             let result = loop {
                 tokio::select! {
                     result = &mut pending => break result,
@@ -536,19 +503,21 @@ impl<L: LanguageSession> Shell<L> {
             return match result {
                 Ok(shutdown) => Ok(shutdown),
                 Err(error) => {
-                    report_failure(&self.services, request, reply, &error, self.execution_count).await?;
+                    services.shared.report_failure(inbound, self.execution_count, &error).await?;
                     if error.kind() == ErrorKind::Closed { Err(error) } else { Ok(false) }
                 }
             };
-        } else if item.inbound.message.metadata.get("hold").and_then(Value::as_bool).unwrap_or(false) {
-            begin_hold(self.execution_count, &self.services.shared.iopub, &self.services.shared.session, &item).await?;
-            self.held = Some(Held { item, deadline: Instant::now() + self.services.shared.config.hold_timeout });
         } else {
-            let interrupt = ExecutionInterrupt::default();
-            let execution = execute_request(&item.inbound.message.content);
-            let execution_count = self.count_execution(&execution);
-            let task = tokio::spawn(run_execution(self.services.clone(), item.inbound, execution, execution_count, interrupt.clone()));
-            self.active = Some(ActiveExecution { task, interrupt });
+            let execution = execute_request(&request.content);
+            if request.metadata.get("hold").and_then(Value::as_bool).unwrap_or(false) {
+                self.services.shared.start_execution(request, &execution, self.execution_count).await?;
+                self.held = Some(Held { item, deadline: Instant::now() + self.services.shared.config.hold_timeout });
+            } else {
+                let interrupt = ExecutionInterrupt::default();
+                let execution_count = self.count_execution(&execution);
+                let task = tokio::spawn(run_execution(self.services.clone(), item.inbound, execution, execution_count, interrupt.clone()));
+                self.active = Some(ActiveExecution { task, interrupt });
+            }
         }
         Ok(false)
     }
@@ -575,9 +544,8 @@ impl<L: LanguageSession> Shell<L> {
                 message = self.incoming.recv() => self.enqueue(message.ok_or_else(|| Error::closed("shell service"))?),
                 control = self.controls.recv() => self.apply_control(control.ok_or_else(|| Error::closed("shell control"))?).await?,
                 result = wait_execution(&mut self.active) => self.execution_done(result?).await?,
-                _ = wait_hold(self.held.as_ref().map(|held| held.deadline)), if self.held.is_some() => {
-                    finish_hold(self.execution_count, &self.services.shared.iopub, &self.services.shared.session,
-                        self.held.take().unwrap().item, "timeout").await?;
+                _ = wait_hold(self.held.as_ref().map(|held| held.deadline)) => {
+                    self.finish_hold("timeout").await?;
                     self.abort_pending().await?;
                 }
             }
@@ -585,95 +553,208 @@ impl<L: LanguageSession> Shell<L> {
     }
 }
 
-struct ShellHandle { incoming: mpsc::Sender<Inbound>, controls: mpsc::Sender<ShellControl>, task: JoinHandle<Result<()>> }
+type Ready = watch::Receiver<Option<Result<()>>>;
+struct ShellHandle { incoming: mpsc::Sender<Inbound>, controls: mpsc::Sender<ShellControl>, task: JoinHandle<Result<()>>, ready: Ready }
 
-#[derive(Clone)]
-struct KernelServices {
-    iopub: Iopub, stdin: Stdin, session: Session, connection: Arc<Value>, supports_subshells: bool, config: KernelConfig,
-    subshells: UnboundedSender<SessionCommand>, failures: UnboundedSender<Error>
-}
-
-impl KernelServices {
-    fn spawn_shell(&self, language: impl LanguageSession) -> ShellHandle {
-        let (incoming, requests) = mpsc::channel(256);
-        let (controls, shell_controls) = mpsc::channel(64);
-        let services = ShellServices { language, shared: self.clone() };
-        let shell = Shell { services, incoming: requests, controls: shell_controls, queue: BinaryHeap::new(), order: 0, held: None, active: None,
-            stopping: false, execution_count: 0 };
-        ShellHandle { incoming, controls, task: tokio::spawn(shell.run()) }
+impl ShellHandle {
+    async fn started(child: Result<(String, Ready)>) -> Result<String> {
+        let (id, mut ready) = child?;
+        ready.wait_for(Option::is_some).await.map_err(|_| Error::closed("subshell startup"))?.clone().unwrap()?;
+        Ok(id)
     }
 
-    /// Stops `shell` without blocking the caller, then runs `done`. Code that ignores the interrupt can keep a shell running indefinitely.
-    fn stop_in_background(&self, shell: ShellHandle, interrupt: bool, done: impl Future<Output = Result<()>> + Send + 'static) {
-        let failures = self.failures.clone();
-        tokio::spawn(async move {
-            let result = async { stop_shell(shell, interrupt).await?; done.await }.await;
-            if let Err(error) = result { let _ = failures.send(error); }
+    // A failed startup can close the receiver before Shells::finished collects the task's result.
+    async fn send(&self, control: ShellControl) { let _ = self.controls.send(control).await; }
+
+    async fn release(&self, msg_id: &str, status: &str) -> bool {
+        if !matches!(*self.ready.borrow(), Some(Ok(()))) { return false; }
+        let (complete, result) = oneshot::channel();
+        self.send(ShellControl::Release { msg_id: msg_id.to_owned(), status: status.to_owned(), complete }).await;
+        result.await.unwrap_or(false)
+    }
+
+    async fn stop(self, interrupt: bool) -> Result<()> {
+        if interrupt { self.send(ShellControl::Interrupt).await; }
+        self.send(ShellControl::Stop).await;
+        self.task.await?
+    }
+}
+
+fn subshell_id(request: &Message) -> &str { request.header.get("subshell_id").and_then(Value::as_str).unwrap_or("") }
+
+/// A control reply for a request that failed.
+fn failure(ename: &str, evalue: impl ToString) -> Value { json!({"status": "error", "ename": ename, "evalue": evalue.to_string(), "traceback": []}) }
+
+/// The running shells by subshell id, where "" is the parent, and the subshell that runs each client session's executions.
+struct Shells<L: Language> {
+    language: Arc<L>, parent: L::Session, services: KernelServices, running: HashMap<String, ShellHandle>, routes: HashMap<String, String>
+}
+
+impl<L: Language> Shells<L> {
+    fn new(language: L, parent: L::Session, services: KernelServices) -> Self {
+        let running = HashMap::from([(String::new(), services.spawn_shell(future::ready(Ok(parent.clone()))))]);
+        Self { language: Arc::new(language), parent, services, running, routes: HashMap::new() }
+    }
+
+    /// Reserve the id and queue now. Only explicit creation waits for the language's factory.
+    fn create(&mut self, requested_id: Option<String>) -> Result<(String, Ready)> {
+        let id = requested_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        if id.is_empty() { return Err(Error::new(ErrorKind::InvalidInput, "subshell_id cannot be empty")); }
+        if !self.services.supports_subshells { return Err(Error::new(ErrorKind::Unavailable, "kernel subshells are not supported")); }
+        let child = self.running.entry(id.clone()).or_insert_with(|| {
+            let language = self.language.clone();
+            self.services.spawn_shell(async move { language.create_child().await })
         });
+        Ok((id, child.ready.clone()))
     }
-}
 
-fn subshell_id(request: &Message) -> &str { request.header.get("subshell_id").and_then(Value::as_str).filter(|id| !id.is_empty()).unwrap_or("") }
+    fn remove(&mut self, id: &str) -> Option<ShellHandle> { self.routes.retain(|_, routed| routed != id); self.running.remove(id) }
 
-async fn reply_subshell_error(iopub: &Iopub, session: &Session, inbound: Inbound, ename: &str, evalue: String) -> Result<()> {
-    let request = inbound.message;
-    if !request.msg_type().ends_with("_request") { return Ok(()); }
-    let content = error_content(&request, 0, ename, evalue);
-    reply_error(iopub, session, &request, &inbound.reply, content).await
-}
+    /// Waits for a shell to end, then forgets it. True for the parent, which ends the kernel.
+    async fn finished(&mut self) -> Result<bool> {
+        let (id, result) = poll_fn(|cx| {
+            for (id, shell) in &mut self.running {
+                if let Poll::Ready(result) = Pin::new(&mut shell.task).poll(cx) { return Poll::Ready((id.clone(), result)); }
+            }
+            Poll::Pending
+        }).await;
+        self.remove(&id);
+        result??;
+        Ok(id.is_empty())
+    }
 
-async fn reply_subshell_not_found(iopub: &Iopub, session: &Session, inbound: Inbound) -> Result<()> {
-    let id = subshell_id(&inbound.message).to_owned();
-    reply_subshell_error(iopub, session, inbound, "SubshellNotFound", format!("Unknown subshell_id {id:?}")).await
-}
+    async fn route(&mut self, inbound: Inbound) -> Result<()> {
+        let request = &inbound.message;
+        let mut id = subshell_id(request).to_owned();
+        if !id.is_empty() {
+            if let Err(error) = self.create(Some(id.clone())) {
+                return self.services.reject(&inbound, 0, LanguageError::new("SubshellCreationError", error)).await;
+            }
+        } else if request.msg_type() == "execute_request" && let Some(client) = request.header.get("session").and_then(Value::as_str) {
+            id = self.routes.get(client).cloned().unwrap_or_default();
+        }
+        let rejected = match self.running.get(&id) { Some(shell) => shell.incoming.send(inbound).await.err().map(|error| error.0), None => Some(inbound) };
+        let Some(inbound) = rejected else { return Ok(()) };
+        self.services.reject(&inbound, 0, LanguageError::new("SubshellNotFound", format!("Unknown subshell_id {id:?}"))).await
+    }
 
-async fn route_shell<L: Language>(
-    inbound: Inbound, language: &L, services: &KernelServices, shells: &mut HashMap<String, ShellHandle>, route_overrides: &HashMap<String, String>
-) -> Result<()> {
-    let (iopub, session) = (&services.iopub, &services.session);
-    let explicit = subshell_id(&inbound.message);
-    let client_session = inbound.message.header.get("session").and_then(Value::as_str).unwrap_or("");
-    let id = if !explicit.is_empty() { explicit.to_owned() }
-    else if inbound.message.msg_type() == "execute_request" { route_overrides.get(client_session).cloned().unwrap_or_default() }
-    else { String::new() };
-    if !explicit.is_empty() && !shells.contains_key(&id) {
-        if let Err(error) = create_subshell(language, services, shells, Some(id.clone())).await {
-            return reply_subshell_error(iopub, session, inbound, "SubshellCreationError", error.to_string()).await;
+    /// Routes the shell requests that arrived before a control request, so that the control request applies to them too.
+    async fn route_pending(&mut self, shell: &mut mpsc::Receiver<Inbound>) -> Result<()> {
+        while let Ok(inbound) = shell.try_recv() { self.route(inbound).await? }
+        Ok(())
+    }
+
+    async fn interrupt(&self) { for shell in self.running.values() { shell.send(ShellControl::Interrupt).await; } }
+
+    /// Opens or closes a client session's route for `kernmini.subshell()`.
+    fn apply_command(&mut self, command: SessionCommand) {
+        match command {
+            SessionCommand::Open { client_session, subshell_id, complete } => {
+                let result = if self.routes.contains_key(&client_session) {
+                    Err(Error::new(ErrorKind::InvalidInput, "this client session already has a subshell route"))
+                } else { self.create(subshell_id) };
+                if let Ok((id, _)) = &result { self.routes.insert(client_session, id.clone()); }
+                tokio::spawn(async move { let _ = complete.send(ShellHandle::started(result).await); });
+            }
+            SessionCommand::Close { client_session, subshell_id, delete, complete } => {
+                if self.routes.get(&client_session) != Some(&subshell_id) {
+                    let _ = complete.send(Err(Error::new(ErrorKind::InvalidInput, "subshell route is not active")));
+                    return;
+                }
+                self.routes.remove(&client_session);
+                match delete.then(|| self.remove(&subshell_id)).flatten() {
+                    Some(shell) => self.services.background(async move {
+                        shell.stop(false).await?;
+                        let _ = complete.send(Ok(()));
+                        Ok(())
+                    }),
+                    None => { let _ = complete.send(Ok(())); }
+                }
+            }
         }
     }
-    if let Some(target) = shells.get(&id) {
-        if let Err(error) = target.incoming.send(inbound).await { reply_subshell_not_found(iopub, session, error.0).await? }
-    } else { reply_subshell_not_found(iopub, session, inbound).await?; }
-    Ok(())
-}
 
-async fn route_pending_shells<L: Language>(
-    shell: &mut mpsc::Receiver<Inbound>, language: &L, services: &KernelServices, shells: &mut HashMap<String, ShellHandle>,
-    route_overrides: &HashMap<String, String>) -> Result<()> {
-    while let Ok(inbound) = shell.try_recv() { route_shell(inbound, language, services, shells, route_overrides).await? }
-    Ok(())
-}
+    /// Handles a control request. True to shut the kernel down.
+    async fn control(&mut self, inbound: Inbound, shell: &mut mpsc::Receiver<Inbound>) -> Result<bool> {
+        let request = &inbound.message;
+        let content = &request.content;
+        let ok = json!({"status": "ok"});
+        let reply = match request.msg_type() {
+            "shutdown_request" => json!({"status": "ok", "restart": content["restart"].as_bool().unwrap_or(false)}),
+            "interrupt_request" => {
+                self.route_pending(shell).await?;
+                self.interrupt().await;
+                ok
+            }
+            "create_subshell_request" => {
+                let child = self.create(content["subshell_id"].as_str().map(str::to_owned));
+                let services = self.services.clone();
+                self.services.background(async move {
+                    let reply = match ShellHandle::started(child).await {
+                        Ok(id) => json!({"status": "ok", "subshell_id": id}),
+                        Err(error) => failure(if services.supports_subshells { "SubshellCreationError" } else { "SubshellsNotSupported" }, error),
+                    };
+                    services.reply(&inbound, reply).await
+                });
+                return Ok(false);
+            }
+            "list_subshell_request" => {
+                let ids = self.running.keys().filter(|id| !id.is_empty()).collect::<Vec<_>>();
+                json!({"status": "ok", "subshell_id": ids})
+            }
+            "delete_subshell_request" => {
+                let id = content["subshell_id"].as_str().unwrap_or("");
+                match (!id.is_empty()).then(|| self.remove(id)).flatten() {
+                    None => failure("SubshellNotFound", format!("Unknown subshell_id {id:?}")),
+                    Some(shell) => {
+                        let services = self.services.clone();
+                        self.services.background(async move { shell.stop(true).await?; services.reply(&inbound, ok).await });
+                        return Ok(false);
+                    }
+                }
+            }
+            "release_request" => {
+                self.route_pending(shell).await?;
+                let (msg_id, status) = (content["msg_id"].as_str().unwrap_or(""), content["status"].as_str().unwrap_or("ok"));
+                let mut found = false;
+                for shell in self.running.values() { found |= shell.release(msg_id, status).await; }
+                json!({"status": "ok", "found": found})
+            }
+            "set_env_request" => match HashMap::deserialize(&content["env"]) {
+                Err(error) => failure("InvalidInput", format!("'env' must map names to strings or null: {error}")),
+                Ok(env) => match self.parent.set_env(env).await {
+                    Ok(()) => ok, Err(error) => failure(if error.kind() == ErrorKind::Unavailable { "SetEnvNotSupported" } else { "SetEnvError" }, error)
+                },
+            },
+            "debug_request" => {
+                self.services.status(request, "busy").await?;
+                let result = self.parent.debug(content.clone()).await.unwrap_or_else(|error| {
+                    json!({"response": {
+                        "type": "response", "request_seq": content["seq"], "command": content["command"],
+                        "success": false, "message": error.to_string(),
+                    }})
+                });
+                self.services.reply(&inbound, result.get("response").cloned().unwrap_or_else(|| json!({}))).await?;
+                for event in result["events"].as_array().into_iter().flatten() { self.services.publish(request, "debug_event", event.clone()).await?; }
+                self.services.status(request, "idle").await?;
+                return Ok(false);
+            }
+            msg_type if msg_type.ends_with("_request") => ok,
+            _ => return Ok(false),
+        };
+        self.services.reply(&inbound, reply).await?;
+        Ok(request.msg_type() == "shutdown_request")
+    }
 
-async fn stop_shell(shell: ShellHandle, interrupt: bool) -> Result<()> {
-    if interrupt { let _ = shell.controls.send(ShellControl::Interrupt).await; }
-    let _ = shell.controls.send(ShellControl::Stop).await;
-    shell.task.await?
-}
-
-async fn interrupt_shells(shells: &HashMap<String, ShellHandle>) -> Result<()> {
-    for shell in shells.values() { shell.controls.send(ShellControl::Interrupt).await?; }
-    Ok(())
-}
-
-async fn create_subshell(
-    language: &impl Language, services: &KernelServices, shells: &mut HashMap<String, ShellHandle>, requested_id: Option<String>) -> Result<String> {
-    let id = requested_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    if id.is_empty() { return Err(Error::new(ErrorKind::InvalidInput, "subshell_id cannot be empty")); }
-    if !language.supports_children() { return Err(Error::new(ErrorKind::Unavailable, "subshells are not supported")); }
-    if shells.contains_key(&id) { return Ok(id); }
-    let child = language.create_child().await?;
-    shells.insert(id.clone(), services.spawn_shell(child));
-    Ok(id)
+    /// Signal all shells before waiting: one blocked session can prevent a sibling's teardown on the same loop.
+    async fn shutdown(self, mut result: Result<()>) -> Result<()> {
+        let mut stopping = JoinSet::new();
+        for shell in self.running.into_values() { stopping.spawn(shell.stop(true)); }
+        while let Some(stopped) = stopping.join_next().await {
+            if let Err(error) = stopped? { if result.is_ok() { result = Err(error); } else { eprintln!("kernel shutdown failed: {error}"); } }
+        }
+        result
+    }
 }
 
 pub async fn run_kernel(connection_file: impl AsRef<Path>, language: impl Language) -> Result<()> {
@@ -714,200 +795,41 @@ pub async fn run_kernel_with_interrupter(connection_file: impl AsRef<Path>, lang
     let iopub = Iopub::new(session.clone(), config.iopub_capacity);
     background.spawn(iopub.clone().serve(iopub_listener));
     background.spawn(serve_heartbeat(heartbeat_listener));
-    let supports_children = language.supports_children();
-    let (subshell_send, mut subshell_commands) = mpsc::unbounded_channel();
+    let (subshells, mut subshell_commands) = mpsc::unbounded_channel();
     let (failures, mut failed) = mpsc::unbounded_channel();
-    let kernel_services = KernelServices { iopub: iopub.clone(), stdin: stdin.clone(), session: session.clone(), connection: connection_content.clone(),
-        supports_subshells: supports_children, config, subshells: subshell_send.clone(), failures };
-    let mut shells = HashMap::new();
-    let mut route_overrides = HashMap::<String, String>::new();
+    let services =
+        KernelServices { iopub, stdin, session, connection: connection_content, supports_subshells: language.supports_children(), config, subshells, failures };
     let mut terminate = Box::pin(termination_signal());
     let parent = language.parent();
-    let control_language = parent.clone();
-    let debug_iopub = iopub.clone();
-    let debug_session = session.clone();
-    let runtime = tokio::runtime::Handle::current();
-    let debug_failures = kernel_services.failures.clone();
+    let (runtime, debug) = (tokio::runtime::Handle::current(), services.clone());
     parent.set_debug_sender(Arc::new(move |event| {
-        let iopub = debug_iopub.clone();
-        let session = debug_session.clone();
-        let failures = debug_failures.clone();
+        let services = debug.clone();
         runtime.spawn(async move {
-            if let Err(error) = iopub.publish(session.message("debug_event", event, None)).await { let _ = failures.send(error); }
+            if let Err(error) = services.iopub.publish(services.session.message("debug_event", event, None)).await { let _ = services.failures.send(error); }
         });
     }))?;
-    parent.set_kernel_context(kernel_services.output_context(&Message::default(), None, false, ExecutionInterrupt::default(), 0))?;
-    shells.insert(String::new(), kernel_services.spawn_shell(parent));
+    parent.set_kernel_context(services.output_context(&Message::default(), None, false, ExecutionInterrupt::default(), 0))?;
+    let mut shells = Shells::new(language, parent, services);
     let result = async {
         loop {
-            let inbound = tokio::select! {
+            tokio::select! {
                 result = background.join_next() => {
                     result.expect("kernel services are running")??;
                     return Err(Error::closed("kernel service"));
                 }
                 error = failed.recv() => return Err(error.unwrap_or_else(|| Error::closed("kernel output"))),
-                (id, result) = poll_fn(|cx| {
-                    for (id, shell) in &mut shells {
-                        if let Poll::Ready(result) = std::pin::Pin::new(&mut shell.task).poll(cx) { return Poll::Ready((id.clone(), result)); }
-                    }
-                    Poll::Pending
-                }) => {
-                    shells.remove(&id);
-                    result??;
-                    if id.is_empty() { return Ok(()); }
-                    route_overrides.retain(|_, routed| routed != &id);
-                    continue;
+                parent_ended = shells.finished() => if parent_ended? { return Ok(()); },
+                _ = &mut terminate => return Ok(()),
+                _ = interrupt.notified() => shells.interrupt().await,
+                message = shell.recv() => shells.route(message.ok_or_else(|| Error::closed("shell service"))?).await?,
+                command = subshell_commands.recv() => shells.apply_command(command.ok_or_else(|| Error::closed("subshell command service"))?),
+                message = control.recv() => {
+                    if shells.control(message.ok_or_else(|| Error::closed("control service"))?, &mut shell).await? { return Ok(()); }
                 }
-                _ = &mut terminate => {
-                    return Ok(());
-                }
-                _ = interrupt.notified() => {
-                    interrupt_shells(&shells).await?;
-                    continue;
-                }
-                message = shell.recv() => {
-                    let inbound = message.ok_or_else(|| Error::closed("shell service"))?;
-                    route_shell(inbound, &language, &kernel_services, &mut shells, &route_overrides).await?;
-                    continue;
-                }
-                command = subshell_commands.recv() => {
-                    match command.ok_or_else(|| Error::closed("subshell command service"))? {
-                        SessionCommand::Open { client_session, subshell_id, complete } => {
-                            let result = if route_overrides.contains_key(&client_session) {
-                                Err(Error::new(ErrorKind::InvalidInput, "this client session already has a subshell route"))
-                            } else {
-                                create_subshell(&language, &kernel_services, &mut shells, subshell_id).await.map(|id| {
-                                    route_overrides.insert(client_session, id.clone());
-                                    id
-                                })
-                            };
-                            let _ = complete.send(result);
-                        }
-                        SessionCommand::Close { client_session, subshell_id, delete, complete } => {
-                            if route_overrides.get(&client_session) != Some(&subshell_id) {
-                                let _ = complete.send(Err(Error::new(ErrorKind::InvalidInput, "subshell route is not active")));
-                            } else {
-                                route_overrides.remove(&client_session);
-                                match delete.then(|| shells.remove(&subshell_id)).flatten() {
-                                    Some(shell) => kernel_services.stop_in_background(shell, false, async move { let _ = complete.send(Ok(())); Ok(()) }),
-                                    None => { let _ = complete.send(Ok(())); }
-                                }
-                            }
-                        }
-                    }
-                    continue;
-                }
-                message = control.recv() => message.ok_or_else(|| Error::closed("control service"))?,
-            };
-            let request = inbound.message;
-            let reply = inbound.reply;
-            match request.msg_type() {
-                "shutdown_request" => {
-                    let content = json!({"status": "ok", "restart": request.content.get("restart").and_then(Value::as_bool).unwrap_or(false)});
-                    send_reply(&reply, &session, &request, "shutdown_reply", content).await?;
-                    return Ok(());
-                }
-                "interrupt_request" => {
-                    route_pending_shells(&mut shell, &language, &kernel_services, &mut shells, &route_overrides).await?;
-                    interrupt_shells(&shells).await?;
-                    send_reply(&reply, &session, &request, "interrupt_reply", json!({"status": "ok"})).await?;
-                }
-                "create_subshell_request" => {
-                    if !supports_children {
-                        send_reply(&reply, &session, &request, "create_subshell_reply", json!({
-                            "status": "error", "ename": "SubshellsNotSupported", "evalue": "kernel subshells are not supported", "traceback": [],
-                        })).await?;
-                        continue;
-                    }
-                    let requested_id = request.content.get("subshell_id").and_then(Value::as_str).map(str::to_owned);
-                    let content = match create_subshell(&language, &kernel_services, &mut shells, requested_id).await {
-                        Ok(id) => json!({"status": "ok", "subshell_id": id}),
-                        Err(error) => json!({"status": "error", "ename": "SubshellCreationError", "evalue": error.to_string(), "traceback": []}),
-                    };
-                    send_reply(&reply, &session, &request, "create_subshell_reply", content).await?;
-                }
-                "list_subshell_request" => {
-                    let ids = shells.keys().filter(|id| !id.is_empty()).cloned().collect::<Vec<_>>();
-                    send_reply(&reply, &session, &request, "list_subshell_reply", json!({"status": "ok", "subshell_id": ids})).await?;
-                }
-                "delete_subshell_request" => {
-                    let id = request.content.get("subshell_id").and_then(Value::as_str).unwrap_or("");
-                    if !id.is_empty() && let Some(shell) = shells.remove(id) {
-                        route_overrides.retain(|_, routed| routed != id);
-                        let session = session.clone();
-                        kernel_services.stop_in_background(shell, true, async move {
-                            send_reply(&reply, &session, &request, "delete_subshell_reply", json!({"status": "ok"})).await
-                        });
-                    } else {
-                        send_reply(&reply, &session, &request, "delete_subshell_reply", json!({
-                        "status": "error", "ename": "SubshellNotFound", "evalue": format!("Unknown subshell_id {id:?}"), "traceback": []})).await?;
-                    }
-                }
-                "release_request" => {
-                    route_pending_shells(&mut shell, &language, &kernel_services, &mut shells, &route_overrides).await?;
-                    let msg_id = request.content.get("msg_id").and_then(Value::as_str).unwrap_or("").to_owned();
-                    let release_status = request.content.get("status").and_then(Value::as_str).unwrap_or("ok").to_owned();
-                    let mut found = false;
-                    for shell in shells.values() {
-                        let (complete, result) = oneshot::channel();
-                        shell.controls.send(ShellControl::Release { msg_id: msg_id.clone(), status: release_status.clone(), complete }).await?;
-                        found |= result.await?;
-                    }
-                    let content = json!({"status": "ok", "found": found});
-                    send_reply(&reply, &session, &request, "release_reply", content).await?;
-                }
-                "set_env_request" => {
-                    let content = match parse_env(&request.content) {
-                        Ok(env) => match control_language.set_env(env).await {
-                            Ok(()) => json!({"status": "ok"}),
-                            Err(error) => {
-                                let ename = if error.kind() == ErrorKind::Unavailable { "SetEnvNotSupported" } else { "SetEnvError" };
-                                json!({"status": "error", "ename": ename, "evalue": error.to_string(), "traceback": []})
-                            }
-                        },
-                        Err(msg) => json!({"status": "error", "ename": "InvalidInput", "evalue": msg, "traceback": []}),
-                    };
-                    send_reply(&reply, &session, &request, "set_env_reply", content).await?;
-                }
-                "debug_request" => {
-                    status(&iopub, &session, &request, "busy").await?;
-                    let result = control_language.debug(request.content.clone()).await.unwrap_or_else(|error| {
-                        json!({"response": {
-                            "type": "response", "request_seq": request.content["seq"], "command": request.content["command"],
-                            "success": false, "message": error.to_string(),
-                        }})
-                    });
-                    let response = result.get("response").cloned().unwrap_or_else(|| json!({}));
-                    send_reply(&reply, &session, &request, "debug_reply", response).await?;
-                    if let Some(events) = result.get("events").and_then(Value::as_array) {
-                        for event in events { send_iopub(&iopub, &session, &request, "debug_event", event.clone()).await?; }
-                    }
-                    status(&iopub, &session, &request, "idle").await?;
-                }
-                msg_type if msg_type.ends_with("_request") => {
-                    let reply_type = msg_type.replace("_request", "_reply");
-                    send_reply(&reply, &session, &request, &reply_type, json!({"status": "ok"})).await?;
-                }
-                _ => {}
             }
         }
     }.await;
-    let mut result = result;
-    for (_, shell) in shells.drain() {
-        if let Err(error) = stop_shell(shell, true).await { if result.is_ok() { result = Err(error); } else { eprintln!("kernel shutdown failed: {error}"); } }
-    }
+    let result = shells.shutdown(result).await;
     background.shutdown().await;
     result
-}
-
-fn parse_env(content: &Value) -> std::result::Result<HashMap<String, Option<String>>, String> {
-    let Some(obj) = content.get("env").and_then(Value::as_object) else { return Err("set_env_request requires an 'env' object".into()); };
-    let mut env = HashMap::with_capacity(obj.len());
-    for (k, v) in obj {
-        let val = match v {
-            Value::String(s) => Some(s.clone()), Value::Null => None, _ => return Err(format!("env value for {k:?} must be a string or null"))
-        };
-        env.insert(k.clone(), val);
-    }
-    Ok(env)
 }

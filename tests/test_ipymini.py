@@ -6,7 +6,7 @@ import pytest
 from conkernelclient import JmsgQueues, run_kernel
 from jupywire.ops import parent_id
 
-from test_kernel_echo import _busy, _one, _pubs, _run, _until_stream
+from test_kernel_echo import _one, _pubs, _run, _until_stream
 
 
 IPYTHON_ARGV = [sys.executable, __file__, '{connection_file}']
@@ -77,10 +77,6 @@ async def test_ipython_story():
         assert _one(msgs, 'execute_reply')['content']['status'] == 'ok'
         assert any(m['msg_type'] == 'stream' and m['content']['text'] == 'Ada\n' for m in msgs)
 
-        complete = await kc.cmd.complete(code='x.rea', cursor_pos=5, timeout=5)
-        assert any(match.endswith('real') for match in complete['content']['matches'])
-        inspect = await kc.cmd.inspect(code='x', cursor_pos=1, detail_level=0, timeout=5)
-        assert inspect['content']['found'] and 'int' in inspect['content']['data']['text/plain']
         complete_code = await kc.shell_request('is_complete_request', code='for i in range(2):', timeout=5)
         assert complete_code['content'] == {'status': 'incomplete', 'indent': '    '}
         history = await kc.cmd.history(hist_access_type='tail', output=False, raw=True, n=1, timeout=5)
@@ -102,21 +98,14 @@ async def test_ipython_story():
             assert _one(msgs, 'execute_reply')['content']['status'] == 'ok'
             assert _one(msgs, 'execute_result')['content']['data']['text/plain'] == "'SystemExit'"
 
-        sleeper = kc.run("print('sleeping', flush=True)\nawait asyncio.sleep(.3)", timeout=5)
-        sleeper_msgs = await _until_stream(sleeper, 'sleeping\n')
-        complete = await kc.cmd.complete(code='x.rea', cursor_pos=5, timeout=5)
-        sleeper_msgs += [m async for m in sleeper]
-        assert complete['content']['status'] == 'ok'
-        assert _one(sleeper_msgs, 'execute_reply')['content']['status'] == 'ok'
-
         for marker, code in [('waiting', 'await asyncio.sleep(60)'), ('spinning', 'while True: pass')]:
             running = kc.run(f"print('{marker}', flush=True)\n{code}", timeout=10)
             running_msgs = await _until_stream(running, f'{marker}\n')
-            mid = kc.new_msg_id()
-            complete = asyncio.ensure_future(kc.shell_request('complete_request', code='x.rea', cursor_pos=5, msg_id=mid, timeout=5))
-            await _busy(qs, mid)
+            complete = await kc.cmd.complete(code='x.rea', cursor_pos=5, timeout=5)
+            assert any(match.endswith('real') for match in complete['content']['matches'])
+            inspect = await kc.cmd.inspect(code='x', cursor_pos=1, detail_level=0, timeout=5)
+            assert inspect['content']['found'] and 'int' in inspect['content']['data']['text/plain']
             assert (await kc.interrupt(timeout=5))['content']['status'] == 'ok'
-            assert (await complete)['content']['status'] == 'ok'
             running_msgs += [m async for m in running]
             interrupted = _one(running_msgs, 'execute_reply')['content']
             assert (interrupted['status'], interrupted['ename']) == ('error', 'KeyboardInterrupt')

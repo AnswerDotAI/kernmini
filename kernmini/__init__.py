@@ -20,7 +20,7 @@ Transport and protocol errors map to `KeyboardInterrupt` (interruption), `Timeou
 
 import asyncio, os
 
-from ._bridge import create_shell as _create_shell, run_loop as _run_loop, session_loop as _session_loop
+from ._bridge import child_loop as _child_loop, create_shell as _create_shell, run_loop as _run_loop, session_loop as _session_loop
 from ._native import __version__
 
 __all__ = [
@@ -63,8 +63,8 @@ def run_kernel(
     if loop_factory is None: loop_factory = _default_loop_factory()
     async def run():
         shell = await _create_shell(shell_factory)
-        await run_native(connection_file, shell, shell_factory, loop_factory, owns_process_group, parent_pid)
-    with _session_loop(loop_factory) as loop: return _run_loop(loop, loop.create_task(run()))
+        await run_native(connection_file, shell, shell_factory, children, owns_process_group, parent_pid)
+    with _session_loop(loop_factory) as loop, _child_loop(loop_factory) as children: return _run_loop(loop, loop.create_task(run()))
 
 
 from ._bridge import user_code
@@ -73,7 +73,7 @@ from ._native import CommandGroup, KernelError
 
 """## Subshells and sidecars
 
-Inside a cell running under a `kernmini` kernel, `subshell` opens a temporary subshell for inbound `execute_request` messages from the same client session and deletes it on exit. `sidecar` routes them through the kernel's persistent `"sidecar"` subshell instead. Both raise `RuntimeError` if called outside an active `kernmini` cell.
+Inside a cell running under a `kernmini` kernel, `subshell` opens a temporary subshell for inbound `execute_request` messages from the same client session and deletes it on exit. `sidecar` routes them through the kernel's persistent `"sidecar"` subshell instead. Both helpers require a cell on the main shell. Child sessions share one event loop on a separate thread. The helpers wait synchronously, so calling them on that loop would block the routed execution.
 
 ```python
 with sidecar(): wait_for_external_event()

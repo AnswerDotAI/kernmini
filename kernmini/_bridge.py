@@ -1,4 +1,4 @@
-import asyncio, contextvars
+import asyncio, contextvars, threading, time
 from contextlib import contextmanager, nullcontext
 from fastcore.aio import maybe_await
 from ._concur import _subshell, sidecar, subshell
@@ -32,11 +32,26 @@ def session_loop(loop_factory):
         finally: asyncio.set_event_loop(None)
 
 
-def run_child_loop(factory, loop_factory, ready):
-    with session_loop(loop_factory) as loop:
-        target = run_loop(loop, loop.create_task(create_shell(factory)))
-        ready(loop, target)
-        run_loop(loop)
+@contextmanager
+def child_loop(loop_factory):
+    "One event loop for all subshells, alive between turns."
+    loop = loop_factory()
+    def serve():
+        with session_loop(lambda: loop): run_loop(loop)
+    thread = threading.Thread(target=serve, name='kernmini-subshells')
+    # A subshell's injected KeyboardInterrupt can only take effect when sleep returns to Python.
+    original_sleep, step = time.sleep, 0.05
+    def sleep(seconds, /):
+        if threading.current_thread() is not thread or not step < seconds <= threading.TIMEOUT_MAX: return original_sleep(seconds)
+        end = time.monotonic() + seconds
+        while (remaining := end - time.monotonic()) > 0: original_sleep(min(remaining, step))
+    thread.start()
+    time.sleep = sleep
+    try: yield loop
+    finally:
+        time.sleep = original_sleep
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join()
 
 
 class _IOPub:
@@ -81,11 +96,10 @@ def user_code():
     return nullcontext() if sink is None else sink
 
 
-def bind_shell(target):
+async def create_shell(factory):
+    target = await maybe_await(factory())
     if hasattr(target, 'bind_kernel'): target.bind_kernel(NativeKernel(target))
-
-
-async def create_shell(factory): return await maybe_await(factory())
+    return target
 
 
 async def execute(target, sink, code, **kwargs):
@@ -100,15 +114,22 @@ async def execute(target, sink, code, **kwargs):
         _current.reset(token)
 
 
-async def request(target, method, content):
-    if (fn := getattr(target, method, None)) is not None: return await maybe_await(fn(**content))
+def request(target, method, content):
+    if (fn := getattr(target, method, None)) is None: return
+    if method in ('complete', 'inspect'): return fn(**content)
+    async def on_loop(): return await maybe_await(fn(**content))
+    return on_loop()
 
 
 async def shutdown(target):
     if hasattr(target, "shutdown"): await maybe_await(target.shutdown())
 
 
-async def set_env(target, env): await maybe_await(target.set_env(env))
+async def set_env(target, env):
+    "Update the shell's environment, or return False if it has no `set_env`"
+    if not hasattr(target, "set_env"): return False
+    await maybe_await(target.set_env(env))
+    return True
 
 
 async def message(target, sink, msg_type, content, buffers):
