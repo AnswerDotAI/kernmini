@@ -1,11 +1,12 @@
 use crate::{Error, ErrorKind, Result};
 use async_trait::async_trait;
+use bytes::Bytes;
 use mpsc::UnboundedSender;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::SyncSender;
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{Notify, mpsc, oneshot};
 
@@ -62,7 +63,7 @@ pub enum LanguageEvent {
 }
 
 pub(crate) enum ContextMessage {
-    Event(LanguageEvent), Flush(oneshot::Sender<()>), Input { prompt: String, password: bool, complete: SyncSender<Result<String>> }
+    Event(LanguageEvent), Flush(oneshot::Sender<()>), Input { identity: Bytes, prompt: String, password: bool, complete: SyncSender<Result<String>> }
 }
 
 pub(crate) enum SessionCommand {
@@ -110,43 +111,40 @@ impl ExecutionInterrupt {
 
 #[derive(Clone)]
 pub struct ExecutionContext {
-    events: mpsc::Sender<ContextMessage>, interrupt: ExecutionInterrupt, subshells: Option<Arc<SubshellAccess>>, parent: Arc<Value>, allow_stdin: bool,
-    execution_count: u64
+    pub(crate) events: mpsc::Sender<ContextMessage>, pub(crate) interrupt: ExecutionInterrupt, pub(crate) subshells: Option<Arc<SubshellAccess>>,
+    pub(crate) parent: Arc<Value>,
+    /// The client that answers `input`, if the execution allows it.
+    pub(crate) stdin: Option<Bytes>, pub(crate) execution_count: u64,
 }
 
-struct SubshellAccess { client_session: String, commands: UnboundedSender<SessionCommand> }
+pub(crate) struct SubshellAccess { pub client_session: String, pub commands: UnboundedSender<SessionCommand> }
 
 impl ExecutionContext {
-    pub(crate) fn new(
-        events: mpsc::Sender<ContextMessage>, interrupt: ExecutionInterrupt, subshells: Option<(String, UnboundedSender<SessionCommand>)>, parent: Value,
-        allow_stdin: bool, execution_count: u64) -> Self {
-        Self { events, interrupt, subshells: subshells.map(|(client_session, commands)| Arc::new(SubshellAccess { client_session, commands })),
-            parent: Arc::new(parent), allow_stdin, execution_count }
-    }
-
     pub async fn emit(&self, event: LanguageEvent) -> Result<()> { self.events.send(ContextMessage::Event(event)).await?; Ok(()) }
 
     pub fn emit_blocking(&self, event: LanguageEvent) -> Result<()> { self.events.blocking_send(ContextMessage::Event(event))?; Ok(()) }
 
     pub fn input(&self, prompt: impl Into<String>, password: bool) -> Result<String> {
-        if !self.allow_stdin { return Err(Error::new(ErrorKind::Unavailable, "input is unavailable in this execution")); }
+        let identity = self.stdin.clone().ok_or_else(|| Error::new(ErrorKind::Unavailable, "input is unavailable in this execution"))?;
         if self.interrupted() { return Err(Error::interrupted()); }
-        let (complete, result) = std::sync::mpsc::sync_channel(1);
-        self.events.blocking_send(ContextMessage::Input { prompt: prompt.into(), password, complete })?;
+        let (complete, result) = sync_channel(1);
+        self.events.blocking_send(ContextMessage::Input { identity, prompt: prompt.into(), password, complete })?;
         result.recv()?
     }
 
     pub fn open_subshell(&self, subshell_id: Option<String>) -> Result<String> {
-        let access = self.subshells.as_ref().ok_or_else(|| Error::new(ErrorKind::Unavailable, "subshells are not available"))?;
-        let (complete, result) = std::sync::mpsc::sync_channel(1);
-        access.commands.send(SessionCommand::Open { client_session: access.client_session.clone(), subshell_id, complete })?;
-        result.recv()?
+        self.command(|client_session, complete| SessionCommand::Open { client_session, subshell_id, complete })
     }
 
     pub fn close_subshell(&self, subshell_id: String, delete: bool) -> Result<()> {
+        self.command(|client_session, complete| SessionCommand::Close { client_session, subshell_id, delete, complete })
+    }
+
+    /// Sends a command for this execution's client session and waits for its result.
+    fn command<T>(&self, command: impl FnOnce(String, SyncSender<Result<T>>) -> SessionCommand) -> Result<T> {
         let access = self.subshells.as_ref().ok_or_else(|| Error::new(ErrorKind::Unavailable, "subshells are not available"))?;
-        let (complete, result) = std::sync::mpsc::sync_channel(1);
-        access.commands.send(SessionCommand::Close { client_session: access.client_session.clone(), subshell_id, delete, complete })?;
+        let (complete, result) = sync_channel(1);
+        access.commands.send(command(access.client_session.clone(), complete))?;
         result.recv()?
     }
 

@@ -1,7 +1,7 @@
 use crate::Result;
 use crate::language::{
     CompleteRequest, ContextMessage, ExecuteRequest, ExecutionContext, ExecutionInterrupt, InspectRequest, Language, LanguageError, LanguageEvent,
-    LanguageMessage, LanguageSession, SessionCommand, reply_defaults,
+    LanguageMessage, LanguageSession, SessionCommand, SubshellAccess, reply_defaults,
 };
 use crate::transport::{Inbound, Iopub, RouterPeers, serve_heartbeat, serve_router};
 use crate::wire::{Message, Session};
@@ -64,7 +64,7 @@ impl Stdin {
         let peers = RouterPeers::default();
         let pending = Arc::new(Mutex::new(HashMap::<String, PendingInput>::new()));
         let (send, mut incoming) = mpsc::channel(64);
-        tasks.spawn(serve_router(listener, session.clone(), send, Some(peers.clone())));
+        tasks.spawn(serve_router(listener, session.clone(), send, peers.clone()));
         let replies = pending.clone();
         tasks.spawn(async move {
             while let Some(inbound) = incoming.recv().await {
@@ -73,7 +73,7 @@ impl Stdin {
                 let value = inbound.message.content.get("value").and_then(Value::as_str).unwrap_or("").to_owned();
                 let mut replies = replies.lock().await;
                 let key = if replies.contains_key(parent) { Some(parent.to_owned()) }
-                else { replies.iter().find(|(_, pending)| pending.identity == inbound.identity).map(|(key, _)| key.clone()) };
+                else { replies.iter().find(|(_, pending)| pending.identity == inbound.reply.identity).map(|(key, _)| key.clone()) };
                 if let Some(pending) = key.and_then(|key| replies.remove(&key)) { let _ = pending.complete.send(Ok(value)); }
             }
             Err(Error::closed("stdin router"))
@@ -174,63 +174,51 @@ impl KernelServices {
         Ok(())
     }
 
-    async fn publish_event(&self, request: &Message, event: LanguageEvent) -> Result<()> {
-        match event {
-            LanguageEvent::Stream { name, text } => self.publish(request, "stream", json!({"name": name, "text": text})).await,
-            LanguageEvent::Message { msg_type, content, metadata, identity, buffers } => {
-                let mut message = self.session.message(&msg_type, content, Some(request));
-                message.metadata = metadata.as_object().cloned().unwrap_or_default();
-                message.identities.extend(identity.map(Bytes::from));
-                message.buffers = buffers.into_iter().map(Bytes::from).collect();
-                self.iopub.publish(message).await
-            }
-        }
-    }
-
     /// The context for messages with parent `request`. An execution passes its client's `identity`, which lets it use stdin and subshells.
     fn output_context(
         &self, request: &Message, identity: Option<Bytes>, silent: bool, interrupt: ExecutionInterrupt, execution_count: u64) -> ExecutionContext {
-        let capacity = self.config.iopub_capacity;
-        let (events, mut output) = mpsc::channel(capacity);
+        let (events, output) = mpsc::channel(self.config.iopub_capacity);
         let client_session = request.header.get("session").and_then(Value::as_str).unwrap_or("").to_owned();
-        let subshells = identity.is_some().then(|| (client_session, self.subshells.clone()));
-        let parent = json!({
+        let subshells = identity.is_some().then(|| Arc::new(SubshellAccess { client_session, commands: self.subshells.clone() }));
+        let parent = Arc::new(json!({
             "header": request.header, "parent_header": request.parent_header,
             "metadata": request.metadata, "content": request.content,
-        });
-        let allow_stdin = identity.is_some() && request.content["allow_stdin"].as_bool().unwrap_or(true);
-        let context = ExecutionContext::new(events, interrupt.clone(), subshells, parent, allow_stdin, execution_count);
+        }));
+        let stdin = identity.filter(|_| request.content["allow_stdin"].as_bool().unwrap_or(true));
+        let context = ExecutionContext { events, interrupt: interrupt.clone(), subshells, parent, stdin, execution_count };
         let (services, request) = (self.clone(), request.clone());
-        tokio::spawn(async move {
-            let pump = async {
-                let mut batch = vec![];
-                while output.recv_many(&mut batch, capacity).await != 0 {
-                    let mut messages = batch.drain(..).peekable();
-                    while let Some(mut message) = messages.next() {
-                        if let ContextMessage::Event(LanguageEvent::Stream { name, text }) = &mut message {
-                            let same = |next: &ContextMessage| matches!(next, ContextMessage::Event(LanguageEvent::Stream { name: next, .. }) if next == name);
-                            while let Some(ContextMessage::Event(LanguageEvent::Stream { text: next, .. })) = messages.next_if(same) { text.push_str(&next); }
-                        }
-                        match message {
-                            ContextMessage::Event(event) => { if !silent { services.publish_event(&request, event).await? } }
-                            ContextMessage::Flush(complete) => { let _ = complete.send(()); }
-                            ContextMessage::Input { prompt, password, complete } => {
-                                let result = if let Some(identity) = &identity {
-                                    services.stdin.request(identity, &request, prompt, password, &interrupt).await
-                                } else { Err(Error::new(ErrorKind::Unavailable, "input is unavailable outside execution")) };
-                                let _ = complete.send(result);
-                            }
-                        }
+        self.background(async move { services.publish_output(output, &request, silent, &interrupt).await });
+        context
+    }
+
+    /// Handles what a context sends, until its last clone goes. Joins consecutive text on one stream into a single message.
+    async fn publish_output(&self, mut output: mpsc::Receiver<ContextMessage>, request: &Message, silent: bool, interrupt: &ExecutionInterrupt) -> Result<()> {
+        let mut batch = vec![];
+        while output.recv_many(&mut batch, self.config.iopub_capacity).await != 0 {
+            let mut messages = batch.drain(..).peekable();
+            while let Some(message) = messages.next() {
+                match message {
+                    ContextMessage::Event(_) if silent => {}
+                    ContextMessage::Event(LanguageEvent::Stream { name, mut text }) => {
+                        let same = |next: &ContextMessage| matches!(next, ContextMessage::Event(LanguageEvent::Stream { name: next, .. }) if *next == name);
+                        while let Some(ContextMessage::Event(LanguageEvent::Stream { text: next, .. })) = messages.next_if(same) { text.push_str(&next); }
+                        self.publish(request, "stream", json!({"name": name, "text": text})).await?;
+                    }
+                    ContextMessage::Event(LanguageEvent::Message { msg_type, content, metadata, identity, buffers }) => {
+                        let mut message = self.session.message(&msg_type, content, Some(request));
+                        message.metadata = metadata.as_object().cloned().unwrap_or_default();
+                        message.identities.extend(identity.map(Bytes::from));
+                        message.buffers = buffers.into_iter().map(Bytes::from).collect();
+                        self.iopub.publish(message).await?;
+                    }
+                    ContextMessage::Flush(complete) => { let _ = complete.send(()); }
+                    ContextMessage::Input { identity, prompt, password, complete } => {
+                        let _ = complete.send(self.stdin.request(&identity, request, prompt, password, interrupt).await);
                     }
                 }
-                Ok::<_, Error>(())
-            };
-            tokio::select! {
-                result = pump => if let Err(error) = result { let _ = services.failures.send(error); },
-                _ = services.failures.closed() => {},
             }
-        });
-        context
+        }
+        Ok(())
     }
 
     /// Queue requests immediately. A child factory may run on a loop occupied by a sibling that the router needs to interrupt.
@@ -257,10 +245,15 @@ impl KernelServices {
         ShellHandle { incoming, controls, task, ready }
     }
 
-    /// Reply once a session starts or ends, without blocking the router.
-    fn background(&self, fut: impl Future<Output = Result<()>> + Send + 'static) {
+    /// Runs `task` until it ends or the kernel does. An error from it ends the kernel.
+    fn background(&self, task: impl Future<Output = Result<()>> + Send + 'static) {
         let failures = self.failures.clone();
-        tokio::spawn(async move { if let Err(error) = fut.await { let _ = failures.send(error); } });
+        tokio::spawn(async move {
+            tokio::select! {
+                result = task => if let Err(error) = result { let _ = failures.send(error); },
+                _ = failures.closed() => {},
+            }
+        });
     }
 }
 
@@ -368,7 +361,7 @@ async fn run_execution(
     let stop_on_error = request.content["stop_on_error"].as_bool().unwrap_or(true);
     let silent = execute.silent;
     shared.start_execution(request, &execute, execution_count).await?;
-    let output = shared.output_context(request, Some(inbound.identity.clone()), silent, interrupt, execution_count);
+    let output = shared.output_context(request, Some(inbound.reply.identity.clone()), silent, interrupt, execution_count);
     let outcome = language.execute(execute, output.clone()).await;
     let flushed = output.flush().await;
     let outcome = match outcome.and_then(|outcome| flushed.map(|_| outcome)) {
@@ -789,8 +782,8 @@ pub async fn run_kernel_with_interrupter(connection_file: impl AsRef<Path>, lang
     let (shell_send, mut shell) = mpsc::channel(256);
     let (control_send, mut control) = mpsc::channel(64);
     let mut background = JoinSet::new();
-    background.spawn(serve_router(shell_listener, session.clone(), shell_send, None));
-    background.spawn(serve_router(control_listener, session.clone(), control_send, None));
+    background.spawn(serve_router(shell_listener, session.clone(), shell_send, RouterPeers::default()));
+    background.spawn(serve_router(control_listener, session.clone(), control_send, RouterPeers::default()));
     let stdin = Stdin::new(stdin_listener, session.clone(), &mut background);
     let iopub = Iopub::new(session.clone(), config.iopub_capacity);
     background.spawn(iopub.clone().serve(iopub_listener));
@@ -804,9 +797,8 @@ pub async fn run_kernel_with_interrupter(connection_file: impl AsRef<Path>, lang
     let (runtime, debug) = (tokio::runtime::Handle::current(), services.clone());
     parent.set_debug_sender(Arc::new(move |event| {
         let services = debug.clone();
-        runtime.spawn(async move {
-            if let Err(error) = services.iopub.publish(services.session.message("debug_event", event, None)).await { let _ = services.failures.send(error); }
-        });
+        let _runtime = runtime.enter();
+        debug.background(async move { services.iopub.publish(services.session.message("debug_event", event, None)).await });
     }))?;
     parent.set_kernel_context(services.output_context(&Message::default(), None, false, ExecutionInterrupt::default(), 0))?;
     let mut shells = Shells::new(language, parent, services);

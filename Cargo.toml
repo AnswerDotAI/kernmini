@@ -39,7 +39,7 @@ serde_json.workspace = true
 sha2 = "0.10"
 tokio.workspace = true
 uuid = { version = "1", features = ["v4"] }
-zmtpmini = "0.2.0"
+zmtpmini = ">=0.2.1, <1"
 
 [profile.test]
 inherits = "release"

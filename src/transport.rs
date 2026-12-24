@@ -1,122 +1,87 @@
 use crate::Result;
 use crate::wire::{Message, Session};
-use crate::{Error, ErrorKind};
+use crate::{Error, ErrorKind, WireError};
 use bytes::Bytes;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
-use tokio::task::{JoinError, JoinSet};
-use zmtpmini::{Incoming, Peer};
+use tokio::sync::{Mutex, mpsc, watch};
+use tokio::task::JoinSet;
+use zmtpmini::{Incoming, Peer, PeerWriter};
 
 /// The largest frame a client may send, such as a cell's code: 1 GiB. A larger frame breaks the connection it arrives on.
 const MAX_FRAME: usize = 1 << 30;
 
-struct SendRequest { frames: Vec<Bytes>, complete: oneshot::Sender<Result<()>> }
-
+/// The replies to one client connection, known by its `identity`. Concurrent sends are serialized. The connection owns the writer, so it closes even if requests are still queued.
 #[derive(Clone)]
-pub struct ReplySink { outgoing: mpsc::Sender<SendRequest>, closed: watch::Receiver<Option<Error>> }
+pub struct ReplySink { pub identity: Bytes, writer: Weak<PeerWriter>, closed: watch::Receiver<Option<Error>> }
 
 impl ReplySink {
     pub async fn send(&self, frames: Vec<Bytes>) -> Result<()> {
-        let (complete, done) = oneshot::channel();
+        let Some(writer) = self.writer.upgrade() else { return Err(self.closed().await) };
         tokio::select! {
             biased;
             error = self.closed() => Err(error),
-            result = async {
-                self.outgoing.send(SendRequest { frames, complete }).await?;
-                done.await?
-            } => result,
+            result = writer.send(frames) => Ok(result?),
         }
     }
 
+    /// Waits for the connection to end and returns why.
     pub async fn closed(&self) -> Error {
-        let mut closed = self.closed.clone();
-        loop {
-            if let Some(error) = closed.borrow_and_update().clone() { return error; }
-            if closed.changed().await.is_err() { return Error::closed("router peer"); }
-        }
+        let ended = self.closed.clone().wait_for(Option::is_some).await.ok().and_then(|error| error.clone());
+        ended.unwrap_or_else(|| Error::closed("router peer"))
     }
 }
 
+/// The connected peers by client identity.
 #[derive(Clone, Default)]
-pub struct RouterPeers { peers: Arc<Mutex<HashMap<Bytes, ReplySink>>>, changed: Arc<Notify> }
+pub struct RouterPeers(watch::Sender<HashMap<Bytes, ReplySink>>);
 
 impl RouterPeers {
-    async fn insert(&self, identity: Bytes, reply: ReplySink) {
-        self.peers.lock().await.insert(identity, reply);
-        self.changed.notify_waiters();
-    }
+    fn insert(&self, reply: ReplySink) { self.0.send_modify(|peers| { peers.insert(reply.identity.clone(), reply); }); }
 
-    async fn remove(&self, identity: &Bytes, reply: &ReplySink) {
-        let mut peers = self.peers.lock().await;
-        if peers.get(identity).is_some_and(|current| current.outgoing.same_channel(&reply.outgoing)) { peers.remove(identity); }
-    }
+    fn remove(&self, reply: &ReplySink) { self.0.send_modify(|peers| peers.retain(|_, peer| !peer.writer.ptr_eq(&reply.writer))); }
 
     pub async fn wait(&self, identity: &Bytes) -> ReplySink {
-        loop {
-            let notified = self.changed.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if let Some(reply) = self.peers.lock().await.get(identity).cloned() { return reply; }
-            notified.await;
-        }
+        self.0.subscribe().wait_for(|peers| peers.contains_key(identity)).await.expect("self holds the sender")[identity].clone()
     }
 }
 
-pub struct Inbound { pub message: Message, pub reply: ReplySink, pub identity: Bytes }
+pub struct Inbound { pub message: Message, pub reply: ReplySink }
 
-pub async fn serve_router(listener: TcpListener, session: Session, incoming: mpsc::Sender<Inbound>, peers: Option<RouterPeers>) -> Result<()> {
+/// Runs `peer` for each connection until the listener fails.
+async fn accept<F: Future<Output = Result<()>> + Send + 'static>(listener: TcpListener, channel: &str, peer: impl Fn(TcpStream) -> F) -> Result<()> {
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
-            stream = listener.accept() => {
-                let (stream, _) = stream?;
-                connections.spawn(router_peer(stream, session.clone(), incoming.clone(), peers.clone()));
+            stream = listener.accept() => { connections.spawn(peer(stream?.0)); }
+            Some(result) = connections.join_next() => {
+                if let Err(error) = result? && error.kind() != ErrorKind::Closed { eprintln!("{channel} peer ended: {error}"); }
             }
-            result = connections.join_next(), if !connections.is_empty() => peer_finished(result.unwrap(), "router")?,
         }
     }
 }
 
-fn peer_finished(result: std::result::Result<Result<()>, JoinError>, channel: &str) -> Result<()> {
-    if let Err(error) = result? && error.kind() != ErrorKind::Closed { eprintln!("{channel} peer ended: {error}"); }
-    Ok(())
+pub async fn serve_router(listener: TcpListener, session: Session, incoming: mpsc::Sender<Inbound>, peers: RouterPeers) -> Result<()> {
+    accept(listener, "router", |stream| router_peer(stream, session.clone(), incoming.clone(), peers.clone())).await
 }
 
-async fn router_peer(stream: TcpStream, session: Session, incoming: mpsc::Sender<Inbound>, peers: Option<RouterPeers>) -> Result<()> {
+async fn router_peer(stream: TcpStream, session: Session, incoming: mpsc::Sender<Inbound>, peers: RouterPeers) -> Result<()> {
     let peer = Peer::router(stream).await?.with_max_frame(MAX_FRAME);
     let identity = Bytes::copy_from_slice(peer.identity().unwrap_or_default());
     let (mut reader, writer) = peer.split();
-    let (send, mut outgoing) = mpsc::channel::<SendRequest>(128);
-    let (closed, close_rx) = watch::channel(None);
-    let reply = ReplySink { outgoing: send, closed: close_rx };
-    let writer_loop = async move {
-        while let Some(request) = outgoing.recv().await {
-            let result = writer.send(request.frames).await.map_err(Error::from);
-            let _ = request.complete.send(result.clone());
-            result?;
+    let writer = Arc::new(writer);
+    let (ended, closed) = watch::channel(None);
+    let reply = ReplySink { identity, writer: Arc::downgrade(&writer), closed };
+    peers.insert(reply.clone());
+    let result: Result<()> = async {
+        loop {
+            let message = match session.decode(reader.recv_message().await?) { Err(WireError::DuplicateSignature) => continue, decoded => decoded? };
+            incoming.send(Inbound { message, reply: reply.clone() }).await?;
         }
-        Ok::<_, Error>(())
-    };
-    if let Some(peers) = &peers { peers.insert(identity.clone(), reply.clone()).await; }
-    let result = tokio::select! {
-        result = writer_loop => result,
-        result = async {
-            loop {
-                match reader.recv().await? {
-                    Incoming::Message(frames) => match session.decode(frames) {
-                        Ok(message) => incoming.send(Inbound { message, reply: reply.clone(), identity: identity.clone() }).await?,
-                        Err(crate::WireError::DuplicateSignature) => continue,
-                        Err(error) => return Err(Error::from(error)),
-                    },
-                    _ => return Err(Error::new(ErrorKind::Protocol, "unexpected command on ROUTER peer")),
-                }
-            }
-        } => result,
-    };
-    closed.send_replace(Some(result.clone().err().unwrap_or_else(|| Error::closed("router peer"))));
-    if let Some(peers) = &peers { peers.remove(&identity, &reply).await; }
+    }.await;
+    ended.send_replace(result.clone().err());
+    peers.remove(&reply);
     result
 }
 
@@ -129,26 +94,14 @@ impl Iopub {
     pub async fn publish(&self, message: Message) -> Result<()> {
         let frames = self.session.encode(&message)?;
         let mut peers = self.peers.lock().await;
-        let mut i = 0;
-        while i < peers.len() { if peers[i].send(frames.clone()).await.is_err() { peers.swap_remove(i); } else { i += 1; } }
+        for peer in peers.iter() { let _ = peer.send(frames.clone()).await; }
+        peers.retain(|peer| !peer.is_closed());
         Ok(())
     }
 
-    pub async fn serve(self, listener: TcpListener) -> Result<()> {
-        let mut connections = JoinSet::new();
-        loop {
-            tokio::select! {
-                stream = listener.accept() => {
-                    let (stream, _) = stream?;
-                    let iopub = self.clone();
-                    connections.spawn(async move { iopub.peer(stream).await });
-                }
-                result = connections.join_next(), if !connections.is_empty() => peer_finished(result.unwrap(), "iopub")?,
-            }
-        }
-    }
+    pub async fn serve(self, listener: TcpListener) -> Result<()> { accept(listener, "iopub", |stream| self.clone().peer(stream)).await }
 
-    async fn peer(&self, stream: TcpStream) -> Result<()> {
+    async fn peer(self, stream: TcpStream) -> Result<()> {
         let peer = Peer::xpublisher(stream).await?.with_max_frame(MAX_FRAME);
         let (mut reader, writer) = peer.split();
         let (send, mut outgoing) = mpsc::channel::<Vec<Bytes>>(self.capacity);
@@ -175,22 +128,8 @@ impl Iopub {
 }
 
 pub async fn serve_heartbeat(listener: TcpListener) -> Result<()> {
-    let mut connections = JoinSet::new();
-    loop {
-        tokio::select! {
-            stream = listener.accept() => {
-                let (stream, _) = stream?;
-                connections.spawn(async move {
-                    let (mut reader, writer) = Peer::reply(stream).await?.with_max_frame(MAX_FRAME).split();
-                    loop {
-                        match reader.recv().await? {
-                            Incoming::Message(message) => writer.send(message).await?,
-                            Incoming::Subscribe(_) | Incoming::Cancel(_) => return Err(Error::new(ErrorKind::Protocol, "subscription command on heartbeat peer")),
-                        }
-                    }
-                });
-            }
-            result = connections.join_next(), if !connections.is_empty() => peer_finished(result.unwrap(), "heartbeat")?,
-        }
-    }
+    accept(listener, "heartbeat", |stream| async move {
+        let (mut reader, writer) = Peer::reply(stream).await?.with_max_frame(MAX_FRAME).split();
+        loop { writer.send(reader.recv_message().await?).await?; }
+    }).await
 }

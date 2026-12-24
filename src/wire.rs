@@ -1,6 +1,6 @@
 use bytes::Bytes;
 use hmac::{Hmac, Mac};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value, to_vec};
 use sha2::Sha256;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -58,44 +58,31 @@ impl Session {
     }
 
     pub fn decode(&self, frames: Vec<Bytes>) -> Result<Message, WireError> {
-        let delimiter = frames.iter().position(|part| &part[..] == DELIMITER).ok_or(WireError::MissingDelimiter)?;
-        if frames.len() < delimiter + 6 { return Err(WireError::MissingParts); }
-        let signature = &frames[delimiter + 1];
-        let json_parts = &frames[delimiter + 2..delimiter + 6];
+        let at = frames.iter().position(|part| &part[..] == DELIMITER).ok_or(WireError::MissingDelimiter)?;
+        let [_, signature, header, parent_header, metadata, content, buffers @ ..] = &frames[at..] else { return Err(WireError::MissingParts) };
         if !self.key.is_empty() {
-            if self.signature(json_parts) != signature.as_ref() { return Err(WireError::BadSignature); }
+            if self.signature(&frames[at + 2..at + 6]) != signature.as_ref() { return Err(WireError::BadSignature); }
             let mut seen = self.seen.lock().expect("wire replay lock poisoned");
             if !seen.insert(signature.to_vec()) { return Err(WireError::DuplicateSignature); }
         }
-        Ok(Message { identities: frames[..delimiter].to_vec(), header: serde_json::from_slice(&json_parts[0])?,
-            parent_header: serde_json::from_slice(&json_parts[1])?, metadata: serde_json::from_slice(&json_parts[2])?,
-            content: serde_json::from_slice(&json_parts[3])?, buffers: frames[delimiter + 6..].to_vec() })
+        Ok(Message { identities: frames[..at].to_vec(), header: serde_json::from_slice(header)?, parent_header: serde_json::from_slice(parent_header)?,
+            metadata: serde_json::from_slice(metadata)?, content: serde_json::from_slice(content)?, buffers: buffers.to_vec() })
     }
 
     pub fn encode(&self, message: &Message) -> Result<Vec<Bytes>, WireError> {
-        let json_parts = [
-            Bytes::from(serde_json::to_vec(&message.header)?), Bytes::from(serde_json::to_vec(&message.parent_header)?),
-            Bytes::from(serde_json::to_vec(&message.metadata)?), Bytes::from(serde_json::to_vec(&message.content)?),
-        ];
-        let mut frames = message.identities.clone();
-        frames.push(Bytes::from_static(DELIMITER));
-        frames.push(Bytes::from(self.signature(&json_parts)));
-        frames.extend(json_parts);
-        frames.extend(message.buffers.clone());
-        Ok(frames)
+        let Message { identities, header, parent_header, metadata, content, buffers } = message;
+        let json = [to_vec(header)?, to_vec(parent_header)?, to_vec(metadata)?, to_vec(content)?].map(Bytes::from);
+        let prefix = [Bytes::from_static(DELIMITER), self.signature(&json).into()];
+        Ok([identities, &prefix[..], &json, buffers].concat())
     }
 
     pub fn message(&self, msg_type: &str, content: Value, parent: Option<&Message>) -> Message {
-        let header = json!({
-            "msg_id": uuid::Uuid::new_v4().to_string(),
-            "session": self.session.as_str(),
-            "username": self.username.as_str(),
-            "date": chrono::Utc::now().to_rfc3339(),
-            "msg_type": msg_type,
-            "version": "5.3",
-        });
-        Message { identities: vec![], header: header.as_object().unwrap().clone(),
-            parent_header: parent.map(|message| message.header.clone()).unwrap_or_default(), metadata: Map::new(), content, buffers: vec![] }
+        let header = [
+            ("msg_id", uuid::Uuid::new_v4().to_string()), ("session", self.session.to_string()), ("username", self.username.to_string()),
+            ("date", chrono::Utc::now().to_rfc3339()), ("msg_type", msg_type.into()), ("version", "5.3".into()),
+        ].map(|(key, value)| (key.to_owned(), value.into()));
+        Message { header: Map::from_iter(header), parent_header: parent.map(|message| message.header.clone()).unwrap_or_default(), content, ..Default::default()
+        }
     }
 
     pub fn reply(&self, request: &Message, msg_type: &str, content: Value) -> Message { self.message(msg_type, content, Some(request)) }
