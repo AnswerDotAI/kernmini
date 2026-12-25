@@ -303,12 +303,22 @@ async fn handle_shell(services: &ShellServices<impl LanguageSession>, inbound: &
     let request = &inbound.message;
     let ShellServices { language, shared } = services;
     let msg_type = request.msg_type();
+    let is_comm = matches!(msg_type, "comm_open" | "comm_msg" | "comm_close");
+    if !is_comm && !msg_type.ends_with("_request") { return Ok(false); }
     let code = || request.content["code"].as_str().unwrap_or("").to_owned();
     let cursor_pos = || request.content["cursor_pos"].as_u64().unwrap_or(0);
-    let busy = shared.status(request, "busy");
+    shared.status(request, "busy").await?;
+    if is_comm {
+        let output = shared.output_context(request, None, false, ExecutionInterrupt::default(), execution_count);
+        language.message(
+                LanguageMessage { msg_type: msg_type.to_owned(), content: request.content.clone(),
+                    buffers: request.buffers.iter().map(|buffer| buffer.to_vec()).collect() }, output.clone()).await?;
+        output.flush().await?;
+        shared.status(request, "idle").await?;
+        return Ok(false);
+    }
     let content = match msg_type {
         "kernel_info_request" => {
-            busy.await?;
             let info = language.kernel_info()?;
             let debugger = language.supports_debugger();
             let mut features = info.supported_features;
@@ -322,35 +332,21 @@ async fn handle_shell(services: &ShellServices<impl LanguageSession>, inbound: &
                 "help_links": [], "debugger": debugger, "supported_features": features,
             })
         }
-        "complete_request" => { busy.await?; language.complete(CompleteRequest { code: code(), cursor_pos: cursor_pos() }).await? }
+        "complete_request" => language.complete(CompleteRequest { code: code(), cursor_pos: cursor_pos() }).await?,
         "inspect_request" => {
-            busy.await?;
             language.inspect(InspectRequest { code: code(), cursor_pos: cursor_pos(), detail_level: request.content["detail_level"].as_u64().unwrap_or(0) })
                 .await?
         }
-        "is_complete_request" => { busy.await?; language.is_complete(code()).await? }
-        "history_request" => { busy.await?; language.history(request.content.clone()).await? }
-        "comm_open" | "comm_msg" | "comm_close" => {
-            let output = shared.output_context(request, None, false, ExecutionInterrupt::default(), execution_count);
-            language.message(
-                    LanguageMessage { msg_type: msg_type.to_owned(), content: request.content.clone(),
-                        buffers: request.buffers.iter().map(|buffer| buffer.to_vec()).collect() }, output.clone()).await?;
-            output.flush().await?;
-            return Ok(false);
-        }
-        _ => {
-            let content = match msg_type {
-                "shutdown_request" => json!({"status": "ok", "restart": request.content["restart"].as_bool().unwrap_or(false)}),
-                "comm_info_request" => language.comm_info(request.content.clone()).await?, "connect_request" => shared.connection.as_ref().clone(),
-                _ if msg_type.ends_with("_request") => json!({"status": "ok"}), _ => return Ok(false)
-            };
-            shared.reply(inbound, content).await?;
-            return Ok(msg_type == "shutdown_request");
-        }
+        "is_complete_request" => language.is_complete(code()).await?,
+        "history_request" => language.history(request.content.clone()).await?,
+        "comm_info_request" => language.comm_info(request.content.clone()).await?,
+        "connect_request" => shared.connection.as_ref().clone(),
+        "shutdown_request" => json!({"status": "ok", "restart": request.content["restart"].as_bool().unwrap_or(false)}),
+        _ => json!({"status": "ok"}),
     };
     shared.reply(inbound, content).await?;
     shared.status(request, "idle").await?;
-    Ok(false)
+    Ok(msg_type == "shutdown_request")
 }
 
 async fn run_execution(
@@ -637,7 +633,11 @@ impl<L: Language> Shells<L> {
         Ok(())
     }
 
-    async fn interrupt(&self) { for shell in self.running.values() { shell.send(ShellControl::Interrupt).await; } }
+    async fn interrupt(&mut self, shell: &mut mpsc::Receiver<Inbound>) -> Result<()> {
+        self.route_pending(shell).await?;
+        for shell in self.running.values() { shell.send(ShellControl::Interrupt).await; }
+        Ok(())
+    }
 
     /// Opens or closes a client session's route for `kernmini.subshell()`.
     fn apply_command(&mut self, command: SessionCommand) {
@@ -674,11 +674,7 @@ impl<L: Language> Shells<L> {
         let ok = json!({"status": "ok"});
         let reply = match request.msg_type() {
             "shutdown_request" => json!({"status": "ok", "restart": content["restart"].as_bool().unwrap_or(false)}),
-            "interrupt_request" => {
-                self.route_pending(shell).await?;
-                self.interrupt().await;
-                ok
-            }
+            "interrupt_request" => { self.interrupt(shell).await?; ok }
             "create_subshell_request" => {
                 let child = self.create(content["subshell_id"].as_str().map(str::to_owned));
                 let services = self.services.clone();
@@ -792,14 +788,16 @@ pub async fn run_kernel_with_interrupter(connection_file: impl AsRef<Path>, lang
     let (failures, mut failed) = mpsc::unbounded_channel();
     let services =
         KernelServices { iopub, stdin, session, connection: connection_content, supports_subshells: language.supports_children(), config, subshells, failures };
-    let mut terminate = Box::pin(termination_signal());
+    let terminate = termination_signal();
+    tokio::pin!(terminate);
     let parent = language.parent();
-    let (runtime, debug) = (tokio::runtime::Handle::current(), services.clone());
-    parent.set_debug_sender(Arc::new(move |event| {
-        let services = debug.clone();
-        let _runtime = runtime.enter();
-        debug.background(async move { services.iopub.publish(services.session.message("debug_event", event, None)).await });
-    }))?;
+    let (debug_tx, mut debug_rx) = mpsc::unbounded_channel();
+    parent.set_debug_sender(Arc::new(move |event| { let _ = debug_tx.send(event); }))?;
+    let debug = services.clone();
+    services.background(async move {
+        while let Some(event) = debug_rx.recv().await { debug.iopub.publish(debug.session.message("debug_event", event, None)).await?; }
+        Ok(())
+    });
     parent.set_kernel_context(services.output_context(&Message::default(), None, false, ExecutionInterrupt::default(), 0))?;
     let mut shells = Shells::new(language, parent, services);
     let result = async {
@@ -812,7 +810,7 @@ pub async fn run_kernel_with_interrupter(connection_file: impl AsRef<Path>, lang
                 error = failed.recv() => return Err(error.unwrap_or_else(|| Error::closed("kernel output"))),
                 parent_ended = shells.finished() => if parent_ended? { return Ok(()); },
                 _ = &mut terminate => return Ok(()),
-                _ = interrupt.notified() => shells.interrupt().await,
+                _ = interrupt.notified() => shells.interrupt(&mut shell).await?,
                 message = shell.recv() => shells.route(message.ok_or_else(|| Error::closed("shell service"))?).await?,
                 command = subshell_commands.recv() => shells.apply_command(command.ok_or_else(|| Error::closed("subshell command service"))?),
                 message = control.recv() => {
