@@ -1,16 +1,17 @@
 use async_trait::async_trait;
 use kernmini::{
-    ExecuteOutcome, ExecuteRequest, ExecutionContext, KernelInfo, KernelInterrupter, LanguageError, LanguageSession, Result, Session,
+    DebugEventSender, ExecuteOutcome, ExecuteRequest, ExecutionContext, KernelInfo, KernelInterrupter, LanguageError, LanguageSession, Result, Session,
     run_kernel_with_interrupter,
 };
 use serde_json::json;
 use std::net::{SocketAddr, TcpListener};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time;
-use zmtpmini::Dealer;
+use zmtpmini::{Dealer, Sub};
 
-#[derive(Clone)]
-struct StdinLanguage;
+#[derive(Clone, Default)]
+struct StdinLanguage { debug: Arc<Mutex<Option<DebugEventSender>>> }
 
 #[async_trait]
 impl LanguageSession for StdinLanguage {
@@ -18,6 +19,8 @@ impl LanguageSession for StdinLanguage {
         Ok(KernelInfo { implementation: "stdin-test".into(), implementation_version: "0.1".into(), supported_features: vec![], banner: String::new(),
             language_info: json!({"name": "test"}) })
     }
+
+    fn set_debug_sender(&self, sender: DebugEventSender) -> Result<()> { *self.debug.lock().unwrap() = Some(sender); Ok(()) }
 
     async fn execute(&self, request: ExecuteRequest, context: ExecutionContext) -> Result<ExecuteOutcome> {
         let res = tokio::task::spawn_blocking(move || context.input(request.code, false)).await.unwrap();
@@ -51,24 +54,45 @@ async fn stdin_input_interrupt_disconnect_and_reply() -> Result<()> {
     std::fs::write(&conn_path, conn.to_string())?;
 
     let interrupter = KernelInterrupter::default();
+    let lang = StdinLanguage::default();
+    let debug = lang.debug.clone();
     let kernel_path = conn_path.clone();
     let kernel_interrupt = interrupter.clone();
-    let kernel = tokio::spawn(async move { run_kernel_with_interrupter(&kernel_path, StdinLanguage, kernel_interrupt).await });
+    let kernel = tokio::spawn(async move { run_kernel_with_interrupter(&kernel_path, lang, kernel_interrupt).await });
 
     let session = Session::new(b"test".to_vec(), "client");
     let shell_addr: SocketAddr = format!("127.0.0.1:{shell_port}").parse().unwrap();
+    let iopub_addr: SocketAddr = format!("127.0.0.1:{iopub_port}").parse().unwrap();
     let stdin_addr: SocketAddr = format!("127.0.0.1:{stdin_port}").parse().unwrap();
     let control_addr: SocketAddr = format!("127.0.0.1:{control_port}").parse().unwrap();
 
-    // Missing stdin peer: interrupting unblocks input() cleanly with Interrupted.
+    // Missing stdin peer: interrupting unblocks input() with Interrupted and aborts queued executes.
     let mut missing_shell = connect_retry(shell_addr, b"missing").await;
     let req = session.message("execute_request", json!({"code": "prompt", "allow_stdin": true}), None);
+    let queued = session.message("execute_request", json!({"code": "queued", "allow_stdin": true}), None);
     missing_shell.send(session.encode(&req)?).await?;
     time::sleep(Duration::from_millis(50)).await;
+    missing_shell.send(session.encode(&queued)?).await?;
+    time::sleep(Duration::from_millis(20)).await;
     interrupter.interrupt();
-    let reply = session.decode(time::timeout(Duration::from_secs(2), missing_shell.recv()).await.unwrap()?)?;
-    assert_eq!(reply.msg_type(), "execute_reply");
-    assert_eq!(reply.content["ename"], "Interrupted");
+    let r1 = session.decode(time::timeout(Duration::from_secs(2), missing_shell.recv()).await.unwrap()?)?;
+    let r2 = session.decode(time::timeout(Duration::from_secs(2), missing_shell.recv()).await.unwrap()?)?;
+    let (active_reply, queued_reply) = if r1.parent_header["msg_id"] == req.msg_id() { (r1, r2) } else { (r2, r1) };
+    assert_eq!(active_reply.content["ename"], "Interrupted");
+    assert_eq!(queued_reply.content["status"], "aborted");
+
+    // Debug events emitted through the registered sender arrive on IOPub in FIFO order.
+    let mut iopub = Sub::connect(iopub_addr).await?;
+    iopub.subscribe(b"").await?;
+    assert_eq!(session.decode(time::timeout(Duration::from_secs(2), iopub.recv()).await.unwrap()?)?.msg_type(), "iopub_welcome");
+    let sender = debug.lock().unwrap().clone().expect("debug sender registered");
+    for i in 0..16 { sender(json!({"seq": i})); }
+    let mut got = Vec::new();
+    while got.len() < 16 {
+        let msg = session.decode(time::timeout(Duration::from_secs(2), iopub.recv()).await.unwrap()?)?;
+        if msg.msg_type() == "debug_event" { got.push(msg.content["seq"].as_u64().unwrap()); }
+    }
+    assert_eq!(got, (0..16).collect::<Vec<_>>());
 
     // Connected stdin peer: interrupt, disconnect, and reply scenarios.
     for scenario in ["interrupt", "disconnect", "reply"] {
