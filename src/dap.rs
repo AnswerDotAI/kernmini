@@ -44,17 +44,15 @@ impl DapClient {
         Ok((Self { inner }, event_rx))
     }
 
-    fn next_sequence(&self) -> u64 { self.inner.next_seq.fetch_add(1, Ordering::AcqRel) }
-
     fn request_sequence(&self, request: &mut Value) -> Result<u64> {
         let content = request.as_object_mut().ok_or_else(|| Error::new(ErrorKind::InvalidInput, "DAP request must be an object"))?;
-        let seq = content.get("seq").and_then(Value::as_u64).filter(|seq| *seq > 0).unwrap_or_else(|| {
-            let seq = self.next_sequence();
-            content.insert("seq".into(), Value::from(seq));
-            seq
-        });
-        let next = seq.checked_add(1).ok_or_else(|| Error::new(ErrorKind::InvalidInput, "DAP request sequence is too large"))?;
-        self.inner.next_seq.fetch_max(next, Ordering::AcqRel);
+        if let Some(seq) = content.get("seq").and_then(Value::as_u64).filter(|seq| *seq > 0) {
+            let next = seq.checked_add(1).ok_or_else(|| Error::new(ErrorKind::InvalidInput, "DAP request sequence is too large"))?;
+            self.inner.next_seq.fetch_max(next, Ordering::AcqRel);
+            return Ok(seq);
+        }
+        let seq = self.inner.next_seq.fetch_add(1, Ordering::AcqRel);
+        content.insert("seq".into(), Value::from(seq));
         Ok(seq)
     }
 
