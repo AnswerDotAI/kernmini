@@ -38,7 +38,7 @@ impl ConnectionInfo {
         if self.signature_scheme != "hmac-sha256" {
             return Err(Error::new(ErrorKind::Unavailable, format!("unsupported signature scheme {}", self.signature_scheme)));
         }
-        Ok(format!("{}:{port}", self.ip))
+        Ok(if self.ip.contains(':') && !self.ip.starts_with('[') { format!("[{}]:{port}", self.ip) } else { format!("{}:{port}", self.ip) })
     }
 }
 

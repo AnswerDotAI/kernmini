@@ -18,11 +18,15 @@ impl Drop for TempDir { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0)
 #[test]
 fn connection_file_allocates_distinct_ports_and_cleans_up() {
     let conn = ConnectionFile::create_local("kernmini-test").unwrap();
-    let info = conn.info().clone();
+    let mut info = conn.info().clone();
     let ports = HashSet::from([info.shell_port, info.iopub_port, info.stdin_port, info.control_port, info.hb_port]);
     assert_eq!(ports.len(), 5);
     assert!(ports.iter().all(|&p| p > 0));
     assert_eq!(ConnectionInfo::read(conn.path()).unwrap(), info);
+    for (ip, want) in [("127.0.0.1", "127.0.0.1:12345"), ("::1", "[::1]:12345"), ("[::1]", "[::1]:12345")] {
+        info.ip = ip.into();
+        assert_eq!(info.address(12345).unwrap(), want);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
