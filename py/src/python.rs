@@ -414,7 +414,7 @@ fn signal_groups(signal: i32) {
 #[pyfunction]
 #[pyo3(signature = (connection_file, target, factory, child_loop, owns_process_group, parent_pid))]
 fn run_kernel<'py>(
-    py: Python<'py>, connection_file: String, target: Py<PyAny>, factory: Py<PyAny>, child_loop: Option<Py<PyAny>>, owns_process_group: bool, parent_pid: i32
+    py: Python<'py>, connection_file: String, target: Py<PyAny>, factory: Py<PyAny>, child_loop: Option<Py<PyAny>>, owns_process_group: bool, parent_pid: u32
 ) -> PyResult<Bound<'py, PyAny>> {
     let interrupt = KernelInterrupter::default();
     let parent = PyShell::new(target, pyo3_async_runtimes::tokio::get_current_locals(py)?);
@@ -433,7 +433,7 @@ fn run_kernel<'py>(
                 _ = async {
                     loop {
                         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                        if unsafe { libc::getppid() } != parent_pid { break }
+                        if std::os::unix::process::parent_id() != parent_pid { break }
                     }
                 } => Ok(()),
             }

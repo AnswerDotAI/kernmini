@@ -125,6 +125,16 @@ pub fn kernelspec_dirs(launcher: Option<&Path>) -> Vec<PathBuf> {
 pub struct KernelSpec { pub name: String, pub spec: Value, pub dir: PathBuf }
 
 impl KernelSpec {
+    /// Load a kernelspec from a directory containing `kernel.json`.
+    pub fn load(dir: impl AsRef<Path>) -> Result<Self> {
+        let dir = dir.as_ref();
+        let path = dir.join("kernel.json");
+        let bytes = fs::read(&path).map_err(|error| Error::from(error).context(format!("reading {}", path.display())))?;
+        let spec = serde_json::from_slice(&bytes).map_err(|error| Error::from(error).context(format!("parsing {}", path.display())))?;
+        let name = dir.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+        Ok(Self { name, spec, dir: dir.to_path_buf() })
+    }
+
     /// Launch command with `{resource_dir}` filled in and bare `python`/`python3` resolved through active `VIRTUAL_ENV`, `CONDA_PREFIX`, launcher prefix, then `PATH`.
     pub fn argv(&self, launcher: Option<&Path>) -> Vec<String> {
         let dir = self.dir.to_string_lossy();
@@ -148,11 +158,9 @@ pub fn discover_kernelspecs(launcher: Option<&Path>) -> BTreeMap<String, KernelS
     for kernels in kernelspec_dirs(launcher) {
         let Ok(entries) = fs::read_dir(&kernels) else { continue };
         for dir in entries.flatten().map(|e| e.path()) {
-            let Ok(text) = fs::read_to_string(dir.join("kernel.json")) else { continue };
-            let name = dir.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
-            match serde_json::from_str(&text) {
-                Ok(spec) => _ = specs.entry(name.clone()).or_insert(KernelSpec { name, spec, dir }),
-                Err(error) => eprintln!("ignoring kernelspec {}: {error}", dir.display()),
+            match KernelSpec::load(&dir) {
+                Ok(spec) => _ = specs.entry(spec.name.clone()).or_insert(spec),
+                Err(error) if error.kind() == ErrorKind::InvalidInput => eprintln!("ignoring kernelspec {}: {error}", dir.display()), Err(_) => {}
             }
         }
     }

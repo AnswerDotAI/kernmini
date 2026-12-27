@@ -20,4 +20,4 @@ pub use language::{
     LanguageError, LanguageEvent, LanguageMessage, LanguageSession, reply_defaults,
 };
 pub use thread_worker::ThreadWorker;
-pub use wire::{Message, Session, WireError};
+pub use wire::{Message, Session, WireError, rfc3339};

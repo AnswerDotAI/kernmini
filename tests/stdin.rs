@@ -1,11 +1,11 @@
 use async_trait::async_trait;
 use kernmini::{
-    ExecuteOutcome, ExecuteRequest, ExecutionContext, KernelInfo, KernelInterrupter, LanguageError, LanguageEvent, LanguageSession, Message, Result, Session,
-    run_kernel_with_interrupter,
+    ConnectionFile, ExecuteOutcome, ExecuteRequest, ExecutionContext, KernelInfo, KernelInterrupter, LanguageError, LanguageEvent, LanguageSession, Message,
+    Result, Session, run_kernel_with_interrupter,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::net::{SocketAddr, TcpListener};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -70,8 +70,6 @@ impl LanguageSession for StdinLanguage {
     async fn shutdown(&self) -> Result<()> { if self.exec_active.load(Ordering::SeqCst) { self.shutdown_raced.store(true, Ordering::SeqCst); } Ok(()) }
 }
 
-fn free_port() -> u16 { TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port() }
-
 async fn connect_retry(addr: SocketAddr, id: &[u8]) -> Dealer<tokio::net::TcpStream> {
     let deadline = time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -94,29 +92,21 @@ async fn recv(session: &Session, sock: &mut Dealer<tokio::net::TcpStream>) -> Re
 
 #[tokio::test]
 async fn stdin_input_interrupt_disconnect_and_reply() -> Result<()> {
-    let (shell_port, iopub_port, stdin_port, control_port, hb_port) = (free_port(), free_port(), free_port(), free_port(), free_port());
-    let conn_path = std::env::temp_dir().join(format!("kernmini-stdin-{}.json", std::process::id()));
-    let conn = json!({
-        "transport": "tcp", "ip": "127.0.0.1", "shell_port": shell_port, "iopub_port": iopub_port,
-        "stdin_port": stdin_port, "control_port": control_port, "hb_port": hb_port,
-        "key": "test", "signature_scheme": "hmac-sha256"
-    });
-    std::fs::write(&conn_path, conn.to_string())?;
+    let conn = ConnectionFile::create_local("kernmini-stdin")?;
+    let info = conn.info();
 
     let interrupter = KernelInterrupter::default();
     let ((debug_tx, debug_rx), (env_tx, env_rx)) = (watch::channel(false), watch::channel(false));
     let lang = StdinLanguage::new(debug_rx, env_rx);
     let (kernel_ctx, mut entered, env_log, shutdown_raced) =
         (lang.kernel_ctx.clone(), lang.entered.subscribe(), lang.env_log.clone(), lang.shutdown_raced.clone());
-    let kernel_path = conn_path.clone();
+    let kernel_path = conn.path().to_path_buf();
     let kernel_interrupt = interrupter.clone();
     let kernel = tokio::spawn(async move { run_kernel_with_interrupter(&kernel_path, lang, kernel_interrupt).await });
 
-    let session = Session::new(b"test".to_vec(), "client");
-    let shell_addr: SocketAddr = format!("127.0.0.1:{shell_port}").parse().unwrap();
-    let iopub_addr: SocketAddr = format!("127.0.0.1:{iopub_port}").parse().unwrap();
-    let stdin_addr: SocketAddr = format!("127.0.0.1:{stdin_port}").parse().unwrap();
-    let control_addr: SocketAddr = format!("127.0.0.1:{control_port}").parse().unwrap();
+    let session = Session::new(info.key.as_bytes(), "client");
+    let addr = |port| -> SocketAddr { info.address(port).unwrap().parse().unwrap() };
+    let (shell_addr, iopub_addr, stdin_addr, control_addr) = (addr(info.shell_port), addr(info.iopub_port), addr(info.stdin_port), addr(info.control_port));
 
     // Missing stdin peer: interrupting unblocks input() with Interrupted and aborts queued executes.
     let mut missing_shell = connect_retry(shell_addr, b"missing").await;
@@ -126,7 +116,7 @@ async fn stdin_input_interrupt_disconnect_and_reply() -> Result<()> {
     time::sleep(Duration::from_millis(20)).await;
     interrupter.interrupt();
     let (r1, r2) = (recv(&session, &mut missing_shell).await?, recv(&session, &mut missing_shell).await?);
-    let (active_reply, queued_reply) = if r1.parent_header["msg_id"] == req_id { (r1, r2) } else { (r2, r1) };
+    let (active_reply, queued_reply) = if r1.parent_id() == Some(req_id.as_str()) { (r1, r2) } else { (r2, r1) };
     assert_eq!((&active_reply.content["ename"], &queued_reply.content["status"]), (&json!("Interrupted"), &json!("aborted")));
 
     // Debug events emitted through the kernel context arrive on IOPub in FIFO order.
@@ -198,6 +188,5 @@ async fn stdin_input_interrupt_disconnect_and_reply() -> Result<()> {
     assert_eq!(recv(&session, &mut shell).await?.content["ename"], "Interrupted");
     time::timeout(Duration::from_secs(5), kernel).await.unwrap().unwrap()?;
     assert!(!shutdown_raced.load(Ordering::SeqCst));
-    let _ = std::fs::remove_file(&conn_path);
     Ok(())
 }

@@ -31,7 +31,6 @@ test = false
 [dependencies]
 async-trait.workspace = true
 bytes = "1"
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 hex = "0.4"
 hmac = "0.12"
 serde = { version = "1", features = ["derive"] }
