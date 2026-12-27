@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use kernmini::{
-    CompleteRequest, DebugEventSender, Error, ErrorKind, ExecuteOutcome, ExecuteRequest, ExecutionContext, InspectRequest, KernelInfo, KernelInterrupter,
-    Language, LanguageError, LanguageEvent, LanguageMessage, LanguageSession, Result, reply_defaults,
+    CompleteRequest, Error, ErrorKind, ExecuteOutcome, ExecuteRequest, ExecutionContext, InspectRequest, KernelInfo, KernelInterrupter, Language,
+    LanguageError, LanguageEvent, LanguageMessage, LanguageSession, Result, reply_defaults,
 };
 use pyo3::exceptions::asyncio::CancelledError;
 use pyo3::exceptions::{PyKeyboardInterrupt, PyOSError, PyRuntimeError, PyTimeoutError, PyValueError};
@@ -62,7 +62,7 @@ fn py_buffers(value: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<u8>>> {
 }
 
 /// Runs `f` with the GIL on one of Tokio's blocking threads. A cell that holds the GIL then blocks only that thread, never the worker threads that serve heartbeats and control requests.
-async fn attach<T: Send + 'static>(f: impl FnOnce(Python<'_>) -> PyResult<T> + Send + 'static) -> Result<T> {
+pub(crate) async fn attach<T: Send + 'static>(f: impl FnOnce(Python<'_>) -> PyResult<T> + Send + 'static) -> Result<T> {
     task::spawn_blocking(move || Python::attach(f)).await?.map_err(Error::adapter)
 }
 
@@ -274,15 +274,7 @@ impl SignalRouter {
     }
 }
 
-#[pyclass]
-struct DebugRouter { sender: DebugEventSender }
-
-#[pymethods]
-impl DebugRouter {
-    fn __call__(&self, py: Python<'_>, event: &Bound<'_, PyAny>) -> PyResult<()> { (self.sender)(py_to_json(py, event)?); Ok(()) }
-}
-
-struct PyLanguage { factory: Arc<Py<PyAny>>, children: TaskLocals, parent: PyShell }
+struct PyLanguage { factory: Arc<Py<PyAny>>, children: Option<TaskLocals>, parent: PyShell }
 
 #[async_trait]
 impl Language for PyLanguage {
@@ -290,15 +282,16 @@ impl Language for PyLanguage {
 
     fn parent(&self) -> Self::Session { self.parent.clone() }
 
-    fn supports_children(&self) -> bool { true }
+    fn supports_children(&self) -> bool { self.children.is_some() }
 
     async fn create_child(&self) -> Result<Self::Session> {
-        let (factory, locals) = (self.factory.clone(), self.children.clone());
+        let Some(children) = &self.children else { return Err(Error::new(ErrorKind::Unavailable, "subshells are not supported")); };
+        let (factory, locals) = (self.factory.clone(), children.clone());
         let shell = attach(move |py| {
             let shell = py.import("kernmini._bridge")?.call_method1("create_shell", (factory.bind(py),))?;
             pyo3_async_runtimes::into_future_with_locals(&locals, shell)
         }).await?.await.map_err(Error::adapter)?;
-        Ok(PyShell::new(shell, self.children.clone()))
+        Ok(PyShell::new(shell, children.clone()))
     }
 }
 
@@ -315,15 +308,6 @@ impl LanguageSession for PyShell {
     }
 
     fn supports_debugger(&self) -> bool { attach_blocking(|py| self.target.bind(py).hasattr("debug_request")).unwrap_or(false) }
-
-    fn set_debug_sender(&self, sender: DebugEventSender) -> Result<()> {
-        attach_blocking(|py| {
-            if self.target.bind(py).hasattr("debugger")? {
-                self.target.getattr(py, "debugger")?.setattr(py, "event_callback", Py::new(py, DebugRouter { sender })?)?;
-            }
-            Ok(())
-        })
-    }
 
     fn set_kernel_context(&self, context: ExecutionContext) -> Result<()> {
         attach_blocking(|py| {
@@ -430,7 +414,7 @@ fn signal_groups(signal: i32) {
 #[pyfunction]
 #[pyo3(signature = (connection_file, target, factory, child_loop, owns_process_group, parent_pid))]
 fn run_kernel<'py>(
-    py: Python<'py>, connection_file: String, target: Py<PyAny>, factory: Py<PyAny>, child_loop: Py<PyAny>, owns_process_group: bool, parent_pid: i32
+    py: Python<'py>, connection_file: String, target: Py<PyAny>, factory: Py<PyAny>, child_loop: Option<Py<PyAny>>, owns_process_group: bool, parent_pid: i32
 ) -> PyResult<Bound<'py, PyAny>> {
     let interrupt = KernelInterrupter::default();
     let parent = PyShell::new(target, pyo3_async_runtimes::tokio::get_current_locals(py)?);
@@ -439,7 +423,8 @@ fn run_kernel<'py>(
     signal.call_method1("signal", (signal.getattr("SIGINT")?, signal_router))?;
     // `signal.signal` only works on the main thread.
     let _ = MAIN_THREAD.set(thread_ident(py)?);
-    let language = PyLanguage { parent, factory: Arc::new(factory), children: TaskLocals::new(child_loop.into_bound(py)) };
+    let children = child_loop.map(|l| TaskLocals::new(l.into_bound(py)));
+    let language = PyLanguage { parent, factory: Arc::new(factory), children };
     pyo3_async_runtimes::tokio::future_into_py(py, async move {
         #[cfg(unix)]
         let result = if owns_process_group {

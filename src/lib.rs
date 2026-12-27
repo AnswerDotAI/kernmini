@@ -16,8 +16,8 @@ pub use kernelspec::{
     KernelSpec, discover_kernelspecs, env_prefixes, install_kernelspec, install_kernelspec_dir, jupyter_data_dir, kernels_dir, kernelspec_dirs, resolve_program,
 };
 pub use language::{
-    CompleteRequest, DebugEventSender, ExecuteOutcome, ExecuteRequest, ExecutionContext, ExecutionInterrupt, InspectRequest, InterruptHandler, KernelInfo,
-    Language, LanguageError, LanguageEvent, LanguageMessage, LanguageSession, reply_defaults,
+    CompleteRequest, ExecuteOutcome, ExecuteRequest, ExecutionContext, ExecutionInterrupt, InspectRequest, InterruptHandler, KernelInfo, Language,
+    LanguageError, LanguageEvent, LanguageMessage, LanguageSession, reply_defaults,
 };
 pub use thread_worker::ThreadWorker;
 pub use wire::{Message, Session, WireError};

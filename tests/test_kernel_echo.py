@@ -108,7 +108,8 @@ async def execution_queue_story(kc):
 @pytest.mark.asyncio
 async def test_python_adapter_story():
     async with run_kernel('echo', ECHO_ARGV) as (_, kc):
-        await echo_kernel_story(kc, ['kernel subshells'], binary=True)
+        await echo_kernel_story(kc, [], binary=True)
+        assert (await kc.ctl.create_subshell(timeout=5))['content']['ename'] == 'SubshellsNotSupported'
         await execution_queue_story(kc)
         assert (await kc.ctl.set_env(env=dict(KERNMINI_TEST_ENV='updated'), timeout=5))['content']['status'] == 'ok'
         assert _one(await _run(kc, 'env:KERNMINI_TEST_ENV'), 'execute_result')['content']['data']['text/plain'] == "'updated'"

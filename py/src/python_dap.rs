@@ -1,4 +1,4 @@
-use crate::python::{json_to_py, py_error, py_to_json};
+use crate::python::{attach, json_to_py, py_error, py_to_json};
 use kernmini::{DapClient, DapRequest, Error, Result};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -45,10 +45,13 @@ impl PyDapClient {
         let (client, mut events) = runtime_block_on(py, DapClient::connect((host, port)))?;
         if let Some(previous) = self.client.lock().expect("DAP client lock poisoned").replace(client) { previous.close(); }
         if let Some(callback) = self.event_callback.as_ref().map(|callback| callback.clone_ref(py)) {
+            let callback = std::sync::Arc::new(callback);
             pyo3_async_runtimes::tokio::get_runtime().spawn(async move {
                 while let Some(event) = events.recv().await {
-                    let result = Python::attach(|py| callback.call1(py, (json_to_py(py, &event)?,)).map(|_| ()));
-                    if let Err(error) = result { eprintln!("DAP event callback failed: {error}"); }
+                    let cb = callback.clone();
+                    if let Err(error) = attach(move |py| cb.call1(py, (json_to_py(py, &event)?,)).map(|_| ())).await {
+                        eprintln!("DAP event callback failed: {error}");
+                    }
                 }
             });
         }

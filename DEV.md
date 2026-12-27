@@ -56,7 +56,7 @@ Kernel developers choose the Jupyter interrupt mechanism in their kernelspec. Se
 
 The public Python `kernmini.run_kernel(connection_file, shell_factory)` is synchronous. It uses loopmini when available, falls back to the standard asyncio loop, and accepts an explicit `loop_factory`. `_native.run_kernel` is the underlying awaitable used by the wrapper.
 
-The factory takes no arguments and may return a shell directly or an awaitable shell. It runs on each session's owning loop, creating the parent shell once and a new shell on each child session. Initialization completes before that session serves requests. Shared language state belongs in the factory closure, as ipymini does for its namespace.
+The factory takes no arguments and may return a shell directly or an awaitable shell. It runs on each session's owning loop, creating the parent shell once and, when `subshells=True`, a new shell on each child session. Initialization completes before that session serves requests. Shared language state belongs in the factory closure, as ipymini does for its namespace.
 
 A Python shell provides:
 
@@ -68,7 +68,7 @@ The adapter uses optional capabilities when present:
 - `bind_kernel(kernel)` provides the kernel proxy with `stream(name, text)`, `request_input(prompt, password=False)`, `iopub.send(msg_type, content=..., metadata=..., ident=..., buffers=...)`, `current_metadata()`, `current_parent()` / `get_parent()`, `subshell()`, `sidecar()`, and `comm_manager` (forwarded from the shell).
 - `output_context()` wraps output from comm handlers.
 - `complete` and `inspect` run on Tokio blocking workers so they can answer while a cell occupies the session's event loop. Use synchronous handlers for this. If a handler returns an awaitable, kernmini awaits it on the session loop. `is_complete` and `history` run on that loop. Omitted services use the same default replies as Rust sessions.
-- `debug_request` and a `debugger.event_callback` provide language-specific DAP integration; `kernmini._native.DapClient` is the optional shared transport.
+- `debug_request` provides language-specific DAP integration; shells publish live DAP events through `kernel.iopub.send("debug_event", content=event)` and may use `kernmini._native.DapClient` as the shared transport.
 - `comm_info` and `message` provide the language's comm manager and incoming comm dispatch. Both may be synchronous or awaitable. Kernmini knows nothing about IPython or ipymini comm objects.
 - `interrupt()` is a synchronous native-language interrupt hook, called on a thread of its own instead of cancelling Python execution. It must be thread-safe and return promptly; it should signal the interpreter, not queue behind its execution.
 - `shutdown()` runs on the shell's owning loop before that loop stops. It may be synchronous or awaitable.
@@ -92,7 +92,7 @@ A `SystemExit` raised inside a task leaves the loop rather than the task, so `ke
 
 `pyo3-async-runtimes` bridges Python awaitables onto their owning loop. kernmini runs its Python calls on Tokio's blocking threads. Its worker threads, which serve heartbeats and control requests, never wait for the GIL. A cell that holds the GIL in C code then delays only the requests that need Python.
 
-A shell runs synchronous user code inside `with kernmini.user_code():`, as ipymini does around `run_cell` and its kernel operations. Without an `interrupt()` hook, kernmini delivers each interrupt request in one of three ways:
+A Python shell wraps synchronous calls in `with kernmini.user_code():` and awaits their results with `await kernmini.await_user_code(value)`. Each coroutine step enters `user_code()` and exits before suspension. A sibling can then use the same thread without receiving the first task's interrupt. Without an `interrupt()` hook, kernmini delivers each interrupt request in one of three ways:
 
 - Code inside `user_code()` gets `KeyboardInterrupt`. On the main thread, kernmini sends SIGINT. Its SIGINT handler raises the exception. SIGINT also ends a blocking system call such as `time.sleep`. On the shared child thread, kernmini injects the exception with `PyThreadState_SetAsyncExc`.
 - An interrupt that arrives before the block starts raises `KeyboardInterrupt` as the block is entered.

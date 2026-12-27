@@ -27,8 +27,6 @@ pub struct InspectRequest { pub code: String, pub cursor_pos: u64, pub detail_le
 #[derive(Clone, Debug)]
 pub struct LanguageMessage { pub msg_type: String, pub content: Value, pub buffers: Vec<Vec<u8>> }
 
-pub type DebugEventSender = Arc<dyn Fn(Value) + Send + Sync>;
-
 #[derive(Clone, Debug, Deserialize)]
 #[serde(from = "Value")]
 pub struct LanguageError { pub ename: String, pub evalue: String, pub traceback: Vec<String> }
@@ -168,7 +166,6 @@ impl ExecutionContext {
 pub trait LanguageSession: Clone + Send + Sync + 'static {
     fn kernel_info(&self) -> Result<KernelInfo>;
     fn supports_debugger(&self) -> bool { false }
-    fn set_debug_sender(&self, _sender: DebugEventSender) -> Result<()> { Ok(()) }
     /// Takes the kernel's parentless context, for messages sent outside any execution.
     fn set_kernel_context(&self, _context: ExecutionContext) -> Result<()> { Ok(()) }
     async fn execute(&self, request: ExecuteRequest, context: ExecutionContext) -> Result<ExecuteOutcome>;

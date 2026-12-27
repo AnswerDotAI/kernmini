@@ -1,9 +1,10 @@
 import asyncio, contextvars, threading, time
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
+from types import coroutine
 from fastcore.aio import maybe_await
 from ._concur import _subshell, sidecar, subshell
 
-__all__ = ["user_code"]
+__all__ = ["user_code", "await_user_code"]
 
 _current = contextvars.ContextVar("kernmini.execution", default=None)
 _kernel = None
@@ -94,6 +95,21 @@ def user_code():
     "Context manager for a shell's synchronous user code. kernmini interrupts code inside it by raising `KeyboardInterrupt`."
     sink = _current.get()
     return nullcontext() if sink is None else sink
+
+
+@coroutine
+def await_user_code(value):
+    "Await a user result, marking the thread as interruptible only while the coroutine is running."
+    __tracebackhide__ = True
+    with closing(maybe_await(value)) as it:
+        step, arg = it.send, None
+        while True:
+            try:
+                with user_code(): yielded = step(arg)
+            except StopIteration as stop: return stop.value
+            try: arg, step = (yield yielded), it.send
+            except GeneratorExit: raise
+            except BaseException as e: arg, step = e, it.throw
 
 
 async def create_shell(factory):

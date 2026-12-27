@@ -55,4 +55,4 @@ class ThreadShell(EchoShell):
         Path(sys.argv[1]).write_text(json.dumps(self.record))
 
 
-if __name__ == '__main__': run_kernel(sys.argv[-1], ThreadShell.create)
+if __name__ == '__main__': run_kernel(sys.argv[-1], ThreadShell.create, subshells=True)
