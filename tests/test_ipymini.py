@@ -158,4 +158,4 @@ if __name__ == "__main__":
     from ipymini.shell import make_shell_factory
     from kernmini import run_kernel as serve_kernel
 
-    serve_kernel(sys.argv[-1], make_shell_factory(), loop_factory=asyncio.new_event_loop)
+    serve_kernel(sys.argv[-1], make_shell_factory(), loop_factory=asyncio.new_event_loop, subshells=True)

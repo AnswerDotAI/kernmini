@@ -19,13 +19,14 @@ Transport and protocol errors map to `KeyboardInterrupt` (interruption), `Timeou
 # - title: API reference
 
 import asyncio, os
+from contextlib import nullcontext
 
 from ._bridge import child_loop as _child_loop, create_shell as _create_shell, run_loop as _run_loop, session_loop as _session_loop
 from ._native import __version__
 
 __all__ = [
     "__version__",
-    "run_kernel", "user_code", "CommandGroup", "KernelError",
+    "run_kernel", "user_code", "await_user_code", "CommandGroup", "KernelError",
     "subshell", "sidecar",
     "ThreadWorker",
     "install_kernelspec", "install_kernelspec_dir",
@@ -40,7 +41,7 @@ def _default_loop_factory():
 
 """## Running a kernel
 
-`run_kernel` starts the Rust transport on the ports in `connection_file`, instantiates the shell via `shell_factory`, and runs until shutdown. Wrap synchronous user code execution inside `with user_code():` so interrupts deliver `KeyboardInterrupt` instead of cancelling the task at the next `await`.
+`run_kernel` starts the Rust transport on the ports in `connection_file`, instantiates the shell via `shell_factory`, and runs until shutdown. Use `with user_code():` for synchronous calls and `await await_user_code(value)` for their results. Interrupts raise `KeyboardInterrupt` during synchronous work and cancel the task while it waits.
 """
 
 
@@ -50,6 +51,7 @@ def run_kernel(
     *,
     loop_factory=None,                  # Optional asyncio loop factory (defaults to `loopmini.new_event_loop` if installed)
     own_process_group: bool = False,    # Move into own POSIX process group and exit cleanly if parent dies
+    subshells: bool = False,            # Enable JEP 91 child subshells on a shared background event loop
 ) -> None:
     "Run a Python shell factory as a Jupyter kernel until shutdown."
     from ._native import run_kernel as run_native
@@ -64,10 +66,11 @@ def run_kernel(
     async def run():
         shell = await _create_shell(shell_factory)
         await run_native(connection_file, shell, shell_factory, children, owns_process_group, parent_pid)
-    with _session_loop(loop_factory) as loop, _child_loop(loop_factory) as children: return _run_loop(loop, loop.create_task(run()))
+    child_ctx = _child_loop(loop_factory) if subshells else nullcontext()
+    with _session_loop(loop_factory) as loop, child_ctx as children: return _run_loop(loop, loop.create_task(run()))
 
 
-from ._bridge import user_code
+from ._bridge import user_code, await_user_code
 from ._native import CommandGroup, KernelError
 
 

@@ -29,9 +29,9 @@ class EchoShell:
 run_kernel(sys.argv[-1], EchoShell, own_process_group=True)
 ```
 
-`run_kernel` creates a persistent asyncio event loop and runs the Rust engine until shutdown. It uses loopmini when installed and the standard asyncio loop otherwise; `loop_factory=` can select one explicitly. The shell factory can be synchronous or asynchronous, and initialization completes before serving requests. The factory is also used to create independent language sessions for JEP 91 subshells. Standalone executables can request process-group ownership, while embedded kernels leave their host process group unchanged by default.
+`run_kernel` creates a persistent asyncio event loop and runs the Rust engine until shutdown. It uses loopmini when installed and the standard asyncio loop otherwise; `loop_factory=` can select one explicitly. The shell factory can be synchronous or asynchronous, and initialization completes before serving requests. Pass `subshells=True` to enable JEP 91 child subshells on a shared background loop. Standalone executables can request process-group ownership, while embedded kernels leave their host process group unchanged by default.
 
-A shell runs synchronous user code inside `with kernmini.user_code():`. An interrupt raises `KeyboardInterrupt` inside the block. Outside it, an interrupt cancels the execution's task at its next `await`.
+Run synchronous user code inside `with kernmini.user_code():`. Pass the result to `await kernmini.await_user_code(value)`. An interrupt raises `KeyboardInterrupt` while the code runs or cancels the task while it waits.
 
 Rust language implementations use the `Language` and `LanguageSession` traits directly. A session with no subshells is a `Language` by itself. `run_kernel_blocking` serves one from a program with no Tokio runtime. `ExecutionContext` provides stream, message, stdin, interrupt, and subshell routing without exposing Jupyter transport details. kernmini keeps each session's execution count, and the context gives each execution its count.
 

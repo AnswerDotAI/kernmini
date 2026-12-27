@@ -325,8 +325,9 @@ async fn handle_shell(services: &ShellServices<impl LanguageSession>, inbound: &
             let info = language.kernel_info()?;
             let debugger = language.supports_debugger();
             let mut features = info.supported_features;
-            if shared.supports_subshells { features.push("kernel subshells".into()); }
-            if debugger { features.push("debugger".into()); }
+            for (on, f) in [(shared.supports_subshells, "kernel subshells"), (debugger, "debugger")] {
+                if on && !features.iter().any(|x| x == f) { features.push(f.into()); }
+            }
             json!({
                 "status": "ok", "protocol_version": "5.3",
                 "implementation": info.implementation,
@@ -823,13 +824,6 @@ pub async fn run_kernel_with_interrupter(connection_file: impl AsRef<Path>, lang
     let terminate = termination_signal();
     tokio::pin!(terminate);
     let parent = language.parent();
-    let (debug_tx, mut debug_rx) = mpsc::unbounded_channel();
-    parent.set_debug_sender(Arc::new(move |event| { let _ = debug_tx.send(event); }))?;
-    let debug = services.clone();
-    services.background(async move {
-        while let Some(event) = debug_rx.recv().await { debug.iopub.publish(debug.session.message("debug_event", event, None)).await?; }
-        Ok(())
-    });
     parent.set_kernel_context(services.output_context(&Message::default(), None, false, ExecutionInterrupt::default(), 0))?;
     let mut shells = Shells::new(language, parent, services);
     let result = async {

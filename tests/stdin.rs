@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use kernmini::{
-    DebugEventSender, ExecuteOutcome, ExecuteRequest, ExecutionContext, KernelInfo, KernelInterrupter, LanguageError, LanguageSession, Message, Result,
-    Session, run_kernel_with_interrupter,
+    ExecuteOutcome, ExecuteRequest, ExecutionContext, KernelInfo, KernelInterrupter, LanguageError, LanguageEvent, LanguageSession, Message, Result, Session,
+    run_kernel_with_interrupter,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -15,14 +15,14 @@ use zmtpmini::{Dealer, Sub};
 
 #[derive(Clone)]
 struct StdinLanguage {
-    debug: Arc<Mutex<Option<DebugEventSender>>>, debug_gate: watch::Receiver<bool>, env_gate: watch::Receiver<bool>, entered: watch::Sender<usize>,
+    kernel_ctx: Arc<Mutex<Option<ExecutionContext>>>, debug_gate: watch::Receiver<bool>, env_gate: watch::Receiver<bool>, entered: watch::Sender<usize>,
     debug_active: Arc<AtomicUsize>, env_active: Arc<AtomicUsize>, env_log: Arc<Mutex<Vec<Option<String>>>>, exec_active: Arc<AtomicBool>,
     shutdown_raced: Arc<AtomicBool>
 }
 
 impl StdinLanguage {
     fn new(debug_gate: watch::Receiver<bool>, env_gate: watch::Receiver<bool>) -> Self {
-        Self { debug: Arc::default(), debug_gate, env_gate, entered: watch::channel(0).0, debug_active: Arc::default(), env_active: Arc::default(),
+        Self { kernel_ctx: Arc::default(), debug_gate, env_gate, entered: watch::channel(0).0, debug_active: Arc::default(), env_active: Arc::default(),
             env_log: Arc::default(), exec_active: Arc::default(), shutdown_raced: Arc::default() }
     }
 
@@ -41,7 +41,7 @@ impl LanguageSession for StdinLanguage {
             language_info: json!({"name": "test"}) })
     }
 
-    fn set_debug_sender(&self, sender: DebugEventSender) -> Result<()> { *self.debug.lock().unwrap() = Some(sender); Ok(()) }
+    fn set_kernel_context(&self, context: ExecutionContext) -> Result<()> { *self.kernel_ctx.lock().unwrap() = Some(context); Ok(()) }
 
     async fn execute(&self, request: ExecuteRequest, context: ExecutionContext) -> Result<ExecuteOutcome> {
         if request.code == "after_shutdown" { self.shutdown_raced.store(true, Ordering::SeqCst); return Ok(ExecuteOutcome::default()); }
@@ -106,7 +106,8 @@ async fn stdin_input_interrupt_disconnect_and_reply() -> Result<()> {
     let interrupter = KernelInterrupter::default();
     let ((debug_tx, debug_rx), (env_tx, env_rx)) = (watch::channel(false), watch::channel(false));
     let lang = StdinLanguage::new(debug_rx, env_rx);
-    let (debug, mut entered, env_log, shutdown_raced) = (lang.debug.clone(), lang.entered.subscribe(), lang.env_log.clone(), lang.shutdown_raced.clone());
+    let (kernel_ctx, mut entered, env_log, shutdown_raced) =
+        (lang.kernel_ctx.clone(), lang.entered.subscribe(), lang.env_log.clone(), lang.shutdown_raced.clone());
     let kernel_path = conn_path.clone();
     let kernel_interrupt = interrupter.clone();
     let kernel = tokio::spawn(async move { run_kernel_with_interrupter(&kernel_path, lang, kernel_interrupt).await });
@@ -128,12 +129,15 @@ async fn stdin_input_interrupt_disconnect_and_reply() -> Result<()> {
     let (active_reply, queued_reply) = if r1.parent_header["msg_id"] == req_id { (r1, r2) } else { (r2, r1) };
     assert_eq!((&active_reply.content["ename"], &queued_reply.content["status"]), (&json!("Interrupted"), &json!("aborted")));
 
-    // Debug events emitted through the registered sender arrive on IOPub in FIFO order.
+    // Debug events emitted through the kernel context arrive on IOPub in FIFO order.
     let mut iopub = Sub::connect(iopub_addr).await?;
     iopub.subscribe(b"").await?;
     assert_eq!(session.decode(time::timeout(Duration::from_secs(2), iopub.recv()).await.unwrap()?)?.msg_type(), "iopub_welcome");
-    let sender = debug.lock().unwrap().clone().expect("debug sender registered");
-    for i in 0..16 { sender(json!({"seq": i})); }
+    let ctx = kernel_ctx.lock().unwrap().clone().expect("kernel context registered");
+    for i in 0..16 {
+        ctx.emit(LanguageEvent::Message { msg_type: "debug_event".into(), content: json!({"seq": i}), metadata: json!({}), identity: None, buffers: vec![] })
+            .await?;
+    }
     let mut got = Vec::new();
     while got.len() < 16 {
         let msg = session.decode(time::timeout(Duration::from_secs(2), iopub.recv()).await.unwrap()?)?;
