@@ -69,7 +69,7 @@ impl Stdin {
         tasks.spawn(async move {
             while let Some(inbound) = incoming.recv().await {
                 if inbound.message.msg_type() != "input_reply" { continue; }
-                let parent = inbound.message.parent_header.get("msg_id").and_then(Value::as_str).unwrap_or("");
+                let parent = inbound.message.parent_id().unwrap_or("");
                 let value = inbound.message.content.get("value").and_then(Value::as_str).unwrap_or("").to_owned();
                 let mut replies = replies.lock().await;
                 let key = if replies.contains_key(parent) { Some(parent.to_owned()) }
@@ -178,7 +178,7 @@ impl KernelServices {
     fn output_context(
         &self, request: &Message, identity: Option<Bytes>, silent: bool, interrupt: ExecutionInterrupt, execution_count: u64) -> ExecutionContext {
         let (events, output) = mpsc::channel(self.config.iopub_capacity);
-        let client_session = request.header.get("session").and_then(Value::as_str).unwrap_or("").to_owned();
+        let client_session = request.session().unwrap_or("").to_owned();
         let subshells = identity.is_some().then(|| Arc::new(SubshellAccess { client_session, commands: self.subshells.clone() }));
         let parent = Arc::new(json!({
             "header": request.header, "parent_header": request.parent_header,
@@ -562,8 +562,6 @@ impl ShellHandle {
     }
 }
 
-fn subshell_id(request: &Message) -> &str { request.header.get("subshell_id").and_then(Value::as_str).unwrap_or("") }
-
 /// A control reply for a request that failed.
 fn failure(ename: &str, evalue: impl ToString) -> Value { json!({"status": "error", "ename": ename, "evalue": evalue.to_string(), "traceback": []}) }
 
@@ -657,15 +655,14 @@ impl<L: Language> Shells<L> {
             self.services.status(request, "idle").await?;
             return Ok(true);
         }
-        let mut id = subshell_id(request).to_owned();
-        if !id.is_empty() {
-            if let Err(error) = self.create(Some(id.clone())) {
-                self.services.reject(&inbound, 0, LanguageError::new("SubshellCreationError", error)).await?;
-                return Ok(false);
-            }
-        } else if request.msg_type() == "execute_request" && let Some(client) = request.header.get("session").and_then(Value::as_str) {
-            id = self.routes.get(client).cloned().unwrap_or_default();
-        }
+        let id = match request.subshell_id() {
+            Some(sub) => match self.create(Some(sub.to_owned())) {
+                Ok((id, _)) => id,
+                Err(error) => { self.services.reject(&inbound, 0, LanguageError::new("SubshellCreationError", error)).await?; return Ok(false); }
+            },
+            None if request.msg_type() == "execute_request" => request.session().and_then(|c| self.routes.get(c)).cloned().unwrap_or_default(),
+            None => String::new(),
+        };
         let rejected = match self.running.get(&id) { Some(shell) => shell.incoming.send(inbound).await.err().map(|error| error.0), None => Some(inbound) };
         if let Some(inbound) = rejected {
             self.services.reject(&inbound, 0, LanguageError::new("SubshellNotFound", format!("Unknown subshell_id {id:?}"))).await?;

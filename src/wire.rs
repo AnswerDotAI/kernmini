@@ -4,9 +4,29 @@ use serde_json::{Map, Value, to_vec};
 use sha2::Sha256;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const DELIMITER: &[u8] = b"<IDS|MSG>";
 type HmacSha256 = Hmac<Sha256>;
+
+/// Format `t` as an RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SS.ffffffZ`).
+pub fn rfc3339(t: SystemTime) -> String {
+    let dur = t.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let secs = dur.as_secs();
+    let micros = dur.subsec_micros();
+    let (days, rem) = (secs / 86_400, secs % 86_400);
+    let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    // Howard Hinnant's civil_from_days algorithm.
+    let z = days + 719_468;
+    let (era, doe) = (z / 146_097, z % 146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + u64::from(mo <= 2);
+    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}.{micros:06}Z")
+}
 
 #[derive(Debug)]
 pub enum WireError { MissingDelimiter, MissingParts, BadSignature, DuplicateSignature, Json(serde_json::Error) }
@@ -33,10 +53,15 @@ pub struct Message {
     pub buffers: Vec<Bytes>
 }
 
-impl Message {
-    pub fn msg_type(&self) -> &str { self.header.get("msg_type").and_then(Value::as_str).unwrap_or("") }
+fn field<'a>(map: &'a Map<String, Value>, key: &str) -> Option<&'a str> { map.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) }
 
-    pub fn msg_id(&self) -> &str { self.header.get("msg_id").and_then(Value::as_str).unwrap_or("") }
+impl Message {
+    pub fn msg_type(&self) -> &str { field(&self.header, "msg_type").unwrap_or("") }
+    pub fn msg_id(&self) -> &str { field(&self.header, "msg_id").unwrap_or("") }
+    pub fn session(&self) -> Option<&str> { field(&self.header, "session") }
+    pub fn subshell_id(&self) -> Option<&str> { field(&self.header, "subshell_id") }
+    pub fn parent_id(&self) -> Option<&str> { field(&self.parent_header, "msg_id") }
+    pub fn parent_session(&self) -> Option<&str> { field(&self.parent_header, "session") }
 }
 
 #[derive(Clone)]
@@ -79,7 +104,7 @@ impl Session {
     pub fn message(&self, msg_type: &str, content: Value, parent: Option<&Message>) -> Message {
         let header = [
             ("msg_id", uuid::Uuid::new_v4().to_string()), ("session", self.session.to_string()), ("username", self.username.to_string()),
-            ("date", chrono::Utc::now().to_rfc3339()), ("msg_type", msg_type.into()), ("version", "5.3".into()),
+            ("date", rfc3339(SystemTime::now())), ("msg_type", msg_type.into()), ("version", "5.3".into()),
         ].map(|(key, value)| (key.to_owned(), value.into()));
         Message { header: Map::from_iter(header), parent_header: parent.map(|message| message.header.clone()).unwrap_or_default(), content, ..Default::default()
         }
