@@ -9,7 +9,7 @@ use crate::{ConnectionInfo, Error, ErrorKind};
 use bytes::Bytes;
 use mpsc::UnboundedSender;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use std::future::{Future, poll_fn};
@@ -119,18 +119,22 @@ impl KernelServices {
 
     async fn status(&self, parent: &Message, state: &str) -> Result<()> { self.publish(parent, "status", json!({"execution_state": state})).await }
 
-    /// Replies to `inbound`. The request's message type names the reply's.
-    async fn reply(&self, inbound: &Inbound, content: Value) -> Result<()> {
+    /// Replies to `inbound`, attaching `metadata`. The request's message type names the reply's.
+    async fn send_reply(&self, inbound: &Inbound, content: Value, metadata: Map<String, Value>) -> Result<()> {
         let request = &inbound.message;
-        let reply = self.session.reply(request, &request.msg_type().replace("_request", "_reply"), content);
+        let mut reply = self.session.reply(request, &request.msg_type().replace("_request", "_reply"), content);
+        reply.metadata = metadata;
         if let Err(error) = inbound.reply.send(self.session.encode(&reply)?).await && error.kind() != ErrorKind::Closed {
             eprintln!("reply to disconnected client failed: {error}");
         }
         Ok(())
     }
 
+    /// Replies to `inbound`. The request's message type names the reply's.
+    async fn reply(&self, inbound: &Inbound, content: Value) -> Result<()> { self.send_reply(inbound, content, Map::new()).await }
+
     /// Replies to `inbound` with `error` and the other fields its message type requires. An execution's error also goes to IOPub.
-    async fn reply_error(&self, inbound: &Inbound, execution_count: u64, error: LanguageError) -> Result<()> {
+    async fn reply_error(&self, inbound: &Inbound, execution_count: u64, error: LanguageError, metadata: Map<String, Value>) -> Result<()> {
         let request = &inbound.message;
         let error = json!({"ename": error.ename, "evalue": error.evalue, "traceback": error.traceback});
         let mut content = match request.msg_type() {
@@ -145,7 +149,7 @@ impl KernelServices {
         };
         content["status"] = json!("error");
         if let (Value::Object(content), Value::Object(error)) = (&mut content, error) { content.extend(error); }
-        self.reply(inbound, content).await
+        self.send_reply(inbound, content, metadata).await
     }
 
     /// Answers a request that never reaches the language.
@@ -153,7 +157,7 @@ impl KernelServices {
         let request = &inbound.message;
         if !request.msg_type().ends_with("_request") { return Ok(()); }
         self.status(request, "busy").await?;
-        self.reply_error(inbound, execution_count, error).await?;
+        self.reply_error(inbound, execution_count, error, Map::new()).await?;
         self.status(request, "idle").await
     }
 
@@ -162,7 +166,7 @@ impl KernelServices {
         let request = &inbound.message;
         if request.msg_type().ends_with("_request") {
             let ename = if error.kind() == ErrorKind::Interrupted { "KeyboardInterrupt" } else { "KernelError" };
-            self.reply_error(inbound, execution_count, LanguageError::new(ename, error)).await?;
+            self.reply_error(inbound, execution_count, LanguageError::new(ename, error), Map::new()).await?;
         } else { eprintln!("{} failed: {error}", request.msg_type()); }
         self.status(request, "idle").await
     }
@@ -300,7 +304,7 @@ async fn wait_execution(active: &mut Option<ActiveExecution>) -> Result<Executio
     if let Some(active) = active { (&mut active.task).await? } else { future::pending().await }
 }
 
-enum ShellControl { Release { msg_id: String, status: String, complete: oneshot::Sender<bool> }, Interrupt, Stop }
+enum ShellControl { Release { msg_id: String, status: String, metadata: Map<String, Value>, complete: oneshot::Sender<bool> }, Interrupt, Stop }
 
 async fn handle_shell(services: &ShellServices<impl LanguageSession>, inbound: &Inbound, execution_count: u64) -> Result<()> {
     let request = &inbound.message;
@@ -322,10 +326,9 @@ async fn handle_shell(services: &ShellServices<impl LanguageSession>, inbound: &
     }
     let content = match msg_type {
         "kernel_info_request" => {
-            let info = language.kernel_info()?;
-            let debugger = language.supports_debugger();
+            let info = language.kernel_info().await?;
             let mut features = info.supported_features;
-            for (on, f) in [(shared.supports_subshells, "kernel subshells"), (debugger, "debugger")] {
+            for (on, f) in [(shared.supports_subshells, "kernel subshells"), (info.debugger, "debugger")] {
                 if on && !features.iter().any(|x| x == f) { features.push(f.into()); }
             }
             json!({
@@ -333,7 +336,7 @@ async fn handle_shell(services: &ShellServices<impl LanguageSession>, inbound: &
                 "implementation": info.implementation,
                 "implementation_version": info.implementation_version,
                 "banner": info.banner, "language_info": info.language_info,
-                "help_links": [], "debugger": debugger, "supported_features": features,
+                "help_links": [], "debugger": info.debugger, "supported_features": features,
             })
         }
         "complete_request" => language.complete(CompleteRequest { code: code(), cursor_pos: cursor_pos() }).await?,
@@ -370,7 +373,7 @@ async fn run_execution(
         }
     };
     let failed = outcome.error.is_some();
-    if let Some(error) = outcome.error { shared.reply_error(&inbound, execution_count, error).await?; } else {
+    if let Some(error) = outcome.error { shared.reply_error(&inbound, execution_count, error, Map::new()).await?; } else {
         if !silent && let Some(result) = outcome.result {
             shared.publish(request, "execute_result", json!({"execution_count": execution_count, "data": result, "metadata": outcome.result_metadata})).await?;
         }
@@ -431,15 +434,15 @@ impl<L: LanguageSession> Shell<L> {
     }
 
     /// Answers the held execution, if there is one. True if `release_status` makes it a failure.
-    async fn finish_hold(&mut self, release_status: &str) -> Result<bool> {
+    async fn finish_hold(&mut self, release_status: &str, metadata: Map<String, Value>) -> Result<bool> {
         let Some(Held { item, .. }) = self.held.take() else { return Ok(false) };
         let (shared, inbound) = (&self.services.shared, &item.inbound);
         let error = match release_status {
             "error" => Some(("HoldError", "released with status error")), "interrupt" => Some(("KeyboardInterrupt", "")),
             "timeout" => Some(("HoldTimeout", "held execution timed out")), _ => None
         };
-        if let Some((ename, evalue)) = error { shared.reply_error(inbound, self.execution_count, LanguageError::new(ename, evalue)).await?; } else {
-            shared.reply(inbound, json!({"status": "ok", "execution_count": null, "user_expressions": {}, "payload": []})).await?;
+        if let Some((ename, evalue)) = error { shared.reply_error(inbound, self.execution_count, LanguageError::new(ename, evalue), metadata).await?; } else {
+            shared.send_reply(inbound, json!({"status": "ok", "execution_count": null, "user_expressions": {}, "payload": []}), metadata).await?;
         }
         shared.status(&inbound.message, "idle").await?;
         Ok(error.is_some())
@@ -447,14 +450,14 @@ impl<L: LanguageSession> Shell<L> {
 
     async fn apply_control(&mut self, control: ShellControl) -> Result<()> {
         match control {
-            ShellControl::Release { msg_id, status, complete } => {
+            ShellControl::Release { msg_id, status, metadata, complete } => {
                 let found = self.held.as_ref().is_some_and(|held| held.item.inbound.message.msg_id() == msg_id);
-                if found && self.finish_hold(&status).await? { self.abort_pending().await? }
+                if found && self.finish_hold(&status, metadata).await? { self.abort_pending().await? }
                 let _ = complete.send(found);
             }
             ShellControl::Interrupt => {
                 if let Some(active) = &self.active { active.interrupt.request()?; }
-                self.finish_hold("interrupt").await?;
+                self.finish_hold("interrupt", Map::new()).await?;
                 self.abort_pending().await?;
             }
             ShellControl::Stop => self.stopping = true,
@@ -478,7 +481,7 @@ impl<L: LanguageSession> Shell<L> {
             self.services.shared.reject(inbound, self.execution_count, error).await?;
             if execute { self.abort_pending().await? }
         } else if !execute {
-            // A completion may need the interpreter thread occupied by the execution we're interrupting.
+            // A shell request may need the interpreter thread occupied by the execution we're interrupting.
             let services = self.services.clone();
             let mut pending = std::pin::pin!(handle_shell(&services, inbound, self.execution_count));
             let result = loop {
@@ -527,7 +530,7 @@ impl<L: LanguageSession> Shell<L> {
                 control = self.controls.recv() => self.apply_control(control.ok_or_else(|| Error::closed("shell control"))?).await?,
                 result = wait_execution(&mut self.active) => self.execution_done(result?).await?,
                 _ = wait_hold(self.held.as_ref().map(|held| held.deadline)) => {
-                    self.finish_hold("timeout").await?;
+                    self.finish_hold("timeout", Map::new()).await?;
                     self.abort_pending().await?;
                 }
             }
@@ -548,10 +551,10 @@ impl ShellHandle {
     // A failed startup can close the receiver before Shells::finished collects the task's result.
     async fn send(&self, control: ShellControl) { let _ = self.controls.send(control).await; }
 
-    async fn release(&self, msg_id: &str, status: &str) -> bool {
+    async fn release(&self, msg_id: &str, status: &str, metadata: &Map<String, Value>) -> bool {
         if !matches!(*self.ready.borrow(), Some(Ok(()))) { return false; }
         let (complete, result) = oneshot::channel();
-        self.send(ShellControl::Release { msg_id: msg_id.to_owned(), status: status.to_owned(), complete }).await;
+        self.send(ShellControl::Release { msg_id: msg_id.to_owned(), status: status.to_owned(), metadata: metadata.clone(), complete }).await;
         result.await.unwrap_or(false)
     }
 
@@ -749,8 +752,9 @@ impl<L: Language> Shells<L> {
             "release_request" => {
                 shutdown = self.route_pending(shell).await?;
                 let (msg_id, status) = (content["msg_id"].as_str().unwrap_or(""), content["status"].as_str().unwrap_or("ok"));
+                let metadata = content["metadata"].as_object().cloned().unwrap_or_default();
                 let mut found = false;
-                for shell in self.running.values() { if shell.release(msg_id, status).await { found = true; break; } }
+                for shell in self.running.values() { if shell.release(msg_id, status, &metadata).await { found = true; break; } }
                 json!({"status": "ok", "found": found})
             }
             "set_env_request" => match HashMap::deserialize(&content["env"]) {
@@ -821,7 +825,7 @@ pub async fn run_kernel_with_interrupter(connection_file: impl AsRef<Path>, lang
     let terminate = termination_signal();
     tokio::pin!(terminate);
     let parent = language.parent();
-    parent.set_kernel_context(services.output_context(&Message::default(), None, false, ExecutionInterrupt::default(), 0))?;
+    parent.set_kernel_context(services.output_context(&Message::default(), None, false, ExecutionInterrupt::default(), 0)).await?;
     let mut shells = Shells::new(language, parent, services);
     let result = async {
         loop {

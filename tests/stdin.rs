@@ -36,12 +36,14 @@ impl StdinLanguage {
 
 #[async_trait]
 impl LanguageSession for StdinLanguage {
-    fn kernel_info(&self) -> Result<KernelInfo> {
+    async fn kernel_info(&self) -> Result<KernelInfo> {
+        self.entered.send_modify(|n| *n += 1);
+        let _ = self.debug_gate.clone().wait_for(|&open| open).await;
         Ok(KernelInfo { implementation: "stdin-test".into(), implementation_version: "0.1".into(), supported_features: vec![], banner: String::new(),
-            language_info: json!({"name": "test"}) })
+            language_info: json!({"name": "test"}), debugger: false })
     }
 
-    fn set_kernel_context(&self, context: ExecutionContext) -> Result<()> { *self.kernel_ctx.lock().unwrap() = Some(context); Ok(()) }
+    async fn set_kernel_context(&self, context: ExecutionContext) -> Result<()> { *self.kernel_ctx.lock().unwrap() = Some(context); Ok(()) }
 
     async fn execute(&self, request: ExecuteRequest, context: ExecutionContext) -> Result<ExecuteOutcome> {
         if request.code == "after_shutdown" { self.shutdown_raced.store(true, Ordering::SeqCst); return Ok(ExecuteOutcome::default()); }
@@ -154,14 +156,15 @@ async fn stdin_input_interrupt_disconnect_and_reply() -> Result<()> {
         }
     }
 
-    // Blocked debug and set_env (each FIFO serialized on independent queues) do not block interrupt; shell shutdown stops routing and drains cleanly.
+    // Blocked kernel_info, debug and set_env (each FIFO serialized on independent queues) do not block interrupt; shell shutdown stops routing and drains cleanly.
     let (mut shell, mut stdin, mut control) =
         (connect_retry(shell_addr, b"c").await, connect_retry(stdin_addr, b"c").await, connect_retry(control_addr, b"c").await);
     send(&session, &mut shell, "execute_request", json!({"code": "block", "allow_stdin": true})).await?;
     assert_eq!(recv(&session, &mut stdin).await?.msg_type(), "input_request");
+    send(&session, &mut shell, "kernel_info_request", json!({})).await?;
     for seq in [1, 2] { send(&session, &mut control, "debug_request", json!({"type": "request", "seq": seq, "command": "inspect"})).await?; }
     for val in [json!("1"), Value::Null] { send(&session, &mut control, "set_env_request", json!({"env": {"A": val}})).await?; }
-    time::timeout(Duration::from_secs(2), entered.wait_for(|&n| n >= 2)).await.unwrap().unwrap();
+    time::timeout(Duration::from_secs(2), entered.wait_for(|&n| n >= 3)).await.unwrap().unwrap();
     send(&session, &mut control, "interrupt_request", json!({})).await?;
     assert_eq!(recv(&session, &mut control).await?.msg_type(), "interrupt_reply");
     assert_eq!(recv(&session, &mut shell).await?.content["ename"], "Interrupted");
@@ -172,6 +175,10 @@ async fn stdin_input_interrupt_disconnect_and_reply() -> Result<()> {
     }
     assert_eq!(*env_log.lock().unwrap(), [Some("1".into()), None]);
     let _ = debug_tx.send(true);
+    let info_reply = recv(&session, &mut shell).await?;
+    assert_eq!(
+        (info_reply.msg_type(), info_reply.content["status"].as_str(), info_reply.content["debugger"].as_bool()), ("kernel_info_reply", Some("ok"), Some(false))
+    );
     let debug_seqs = [recv(&session, &mut control).await?, recv(&session, &mut control).await?].map(|m| {
         assert_eq!(m.msg_type(), "debug_reply");
         m.content["request_seq"].as_u64().unwrap()

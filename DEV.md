@@ -109,7 +109,7 @@ Each session has one execution count, which the shell scheduler keeps. It starts
 Two execute metadata extensions are supported:
 
 - `priority` is numeric and defaults to zero. Higher-priority queued cells run first; active execution is never preempted.
-- `hold: true` emits `execute_input` and parks the queue until a control `release_request` arrives. Strictly higher-priority work may pass the hold. An error release or interrupt engages ordinary stop-on-error behavior.
+- `hold: true` emits `execute_input` and parks the queue until a control `release_request` arrives (optional `metadata` object in `release_request` is attached to the released `execute_reply`). Strictly higher-priority work may pass the hold. An error release or interrupt engages ordinary stop-on-error behavior.
 
 `KERNMINI_HOLD_TIMEOUT` is the hold backstop in seconds and defaults to 3600.
 
