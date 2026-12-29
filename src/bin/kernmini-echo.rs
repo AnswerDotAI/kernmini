@@ -8,9 +8,9 @@ struct EchoSession { previous: Arc<Mutex<String>> }
 
 #[async_trait::async_trait]
 impl LanguageSession for EchoSession {
-    fn kernel_info(&self) -> Result<KernelInfo> {
+    async fn kernel_info(&self) -> Result<KernelInfo> {
         Ok(KernelInfo { implementation: "echokernel".into(), implementation_version: "0.0.1".into(), supported_features: vec![], banner: "echo".into(),
-            language_info: json!({"name": "echo", "version": "1.0", "mimetype": "text/plain", "file_extension": ".txt"}) })
+            language_info: json!({"name": "echo", "version": "1.0", "mimetype": "text/plain", "file_extension": ".txt"}), debugger: false })
     }
 
     async fn execute(&self, request: ExecuteRequest, context: ExecutionContext) -> Result<ExecuteOutcome> {

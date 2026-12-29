@@ -66,9 +66,6 @@ pub(crate) async fn attach<T: Send + 'static>(f: impl FnOnce(Python<'_>) -> PyRe
     task::spawn_blocking(move || Python::attach(f)).await?.map_err(Error::adapter)
 }
 
-/// Runs `f` with the GIL from a synchronous method. Tokio first moves this worker thread's other tasks to another thread.
-fn attach_blocking<T>(f: impl FnOnce(Python<'_>) -> PyResult<T>) -> Result<T> { task::block_in_place(|| Python::attach(f)).map_err(Error::adapter) }
-
 fn thread_ident(py: Python<'_>) -> PyResult<libc::c_ulong> { py.import("threading")?.call_method0("get_ident")?.extract() }
 
 /// The thread that runs the kernel and the parent session's event loop.
@@ -297,24 +294,24 @@ impl Language for PyLanguage {
 
 #[async_trait]
 impl LanguageSession for PyShell {
-    fn kernel_info(&self) -> Result<KernelInfo> {
-        attach_blocking(|py| {
-            let value = py_to_json(py, self.target.call_method0(py, "kernel_info")?.bind(py))?;
+    async fn kernel_info(&self) -> Result<KernelInfo> {
+        let target = self.target.clone();
+        attach(move |py| {
+            let value = py_to_json(py, target.call_method0(py, "kernel_info")?.bind(py))?;
             Ok(KernelInfo { implementation: value["implementation"].as_str().unwrap_or("python").to_owned(),
                 implementation_version: value["implementation_version"].as_str().unwrap_or("0").to_owned(),
                 supported_features: serde_json::from_value(value["supported_features"].clone()).unwrap_or_default(),
-                banner: value["banner"].as_str().unwrap_or("").to_owned(), language_info: value.get("language_info").cloned().unwrap_or_else(|| json!({})) })
-        })
+                banner: value["banner"].as_str().unwrap_or("").to_owned(), language_info: value.get("language_info").cloned().unwrap_or_else(|| json!({})),
+                debugger: target.bind(py).hasattr("debug_request")? })
+        }).await
     }
 
-    fn supports_debugger(&self) -> bool { attach_blocking(|py| self.target.bind(py).hasattr("debug_request")).unwrap_or(false) }
-
-    fn set_kernel_context(&self, context: ExecutionContext) -> Result<()> {
-        attach_blocking(|py| {
+    async fn set_kernel_context(&self, context: ExecutionContext) -> Result<()> {
+        attach(move |py| {
             let sink = Py::new(py, ExecutionSink { context, shell: None })?;
             py.import("kernmini._bridge")?.call_method1("set_kernel_sink", (sink,))?;
             Ok(())
-        })
+        }).await
     }
 
     async fn execute(&self, request: ExecuteRequest, context: ExecutionContext) -> Result<ExecuteOutcome> {
@@ -360,11 +357,10 @@ impl LanguageSession for PyShell {
     async fn comm_info(&self, request: Value) -> Result<Value> { Ok(self.request("comm_info", request).await?.unwrap_or_else(reply_defaults::comm_info)) }
 
     async fn debug(&self, request: Value) -> Result<Value> {
-        if !self.supports_debugger() { return Ok(reply_defaults::debug()); }
         let target = self.target.clone();
         attach(move |py| {
-            let request = json_to_py(py, &request)?;
-            py_to_json(py, target.call_method1(py, "debug_request", (request,))?.bind(py))
+            if !target.bind(py).hasattr("debug_request")? { return Ok(reply_defaults::debug()); }
+            py_to_json(py, target.call_method1(py, "debug_request", (json_to_py(py, &request)?,))?.bind(py))
         }).await
     }
 

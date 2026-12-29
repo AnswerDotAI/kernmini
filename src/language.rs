@@ -12,7 +12,8 @@ use tokio::sync::{Notify, mpsc, oneshot};
 
 #[derive(Clone, Debug)]
 pub struct KernelInfo {
-    pub implementation: String, pub implementation_version: String, pub banner: String, pub language_info: Value, pub supported_features: Vec<String>
+    pub implementation: String, pub implementation_version: String, pub banner: String, pub language_info: Value, pub supported_features: Vec<String>,
+    pub debugger: bool
 }
 
 #[derive(Clone, Debug)]
@@ -164,10 +165,9 @@ impl ExecutionContext {
 
 #[async_trait]
 pub trait LanguageSession: Clone + Send + Sync + 'static {
-    fn kernel_info(&self) -> Result<KernelInfo>;
-    fn supports_debugger(&self) -> bool { false }
+    async fn kernel_info(&self) -> Result<KernelInfo>;
     /// Takes the kernel's parentless context, for messages sent outside any execution.
-    fn set_kernel_context(&self, _context: ExecutionContext) -> Result<()> { Ok(()) }
+    async fn set_kernel_context(&self, _context: ExecutionContext) -> Result<()> { Ok(()) }
     async fn execute(&self, request: ExecuteRequest, context: ExecutionContext) -> Result<ExecuteOutcome>;
     async fn complete(&self, request: CompleteRequest) -> Result<Value> { Ok(reply_defaults::complete(request.cursor_pos)) }
     async fn inspect(&self, _request: InspectRequest) -> Result<Value> { Ok(reply_defaults::inspect()) }

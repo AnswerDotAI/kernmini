@@ -93,7 +93,8 @@ async def execution_queue_story(kc):
         assert (await priority)['content']['status'] == 'ok' and order == [priority_id]
         if error == 'KeyboardInterrupt': await kc.interrupt(timeout=5)
         else:
-            release = await kc.ctl.release(msg_id=held_id, status='error' if error else 'ok', timeout=5)
+            extra = {} if error else dict(metadata=dict(balance=9.5))
+            release = await kc.ctl.release(msg_id=held_id, status='error' if error else 'ok', timeout=5, **extra)
             assert release['content']['found'] is True
         held_reply, normal_reply = await asyncio.gather(held, normal)
         assert order == [priority_id, held_id, normal_id]
@@ -102,6 +103,7 @@ async def execution_queue_story(kc):
             assert normal_reply['content']['status'] == 'aborted'
         else:
             assert held_reply['content']['status'] == normal_reply['content']['status'] == 'ok'
+            assert held_reply['metadata'] == dict(balance=9.5)
             assert (await kc.ctl.release(msg_id=held_id, timeout=5))['content']['found'] is False
 
 
