@@ -41,9 +41,10 @@ fn prefix_of_exe(exe: &Path) -> Option<PathBuf> {
     if prefix.as_os_str().is_empty() { None } else { Some(prefix.to_path_buf()) }
 }
 
-fn launcher_prefixes(launcher: Option<&Path>) -> Vec<PathBuf> {
+fn env_prefixes(launcher: Option<&Path>) -> Vec<PathBuf> {
     let mut envs = Vec::new();
     let mut push = |p: PathBuf| { if !p.as_os_str().is_empty() && !envs.contains(&p) { envs.push(p); } };
+    for name in ["VIRTUAL_ENV", "CONDA_PREFIX"] { if let Some(p) = var(name) { push(p); } }
     match launcher {
         Some(p) => { if let Some(prefix) = resolve_program(p).and_then(|r| prefix_of_exe(&r)) { push(prefix); } }
         None => {
@@ -56,23 +57,12 @@ fn launcher_prefixes(launcher: Option<&Path>) -> Vec<PathBuf> {
     envs
 }
 
-/// Python environment prefixes in search order: launcher prefix (preserving venv symlinks), optional `current_exe` fallback when `launcher` is `None`, then `VIRTUAL_ENV` and `CONDA_PREFIX`.
-pub fn env_prefixes(launcher: Option<&Path>) -> Vec<PathBuf> {
-    let mut envs = launcher_prefixes(launcher);
-    for name in ["VIRTUAL_ENV", "CONDA_PREFIX"] { if let Some(p) = var(name) && !envs.contains(&p) { envs.push(p); } }
-    envs
-}
-
-fn prefix_python(prefix: &Path, cmd: &str) -> Option<PathBuf> {
-    #[cfg(windows)] let cands = ["Scripts/python.exe"];
-    #[cfg(not(windows))] let cands = if cmd == "python3" { ["bin/python3", "bin/python"] } else { ["bin/python", "bin/python3"] };
-    cands.into_iter().map(|rel| prefix.join(rel)).find(|p| fs::metadata(p).is_ok_and(|m| m.is_file()))
-}
-
 fn resolve_python(cmd: &str, launcher: Option<&Path>) -> Option<PathBuf> {
-    let active = ["VIRTUAL_ENV", "CONDA_PREFIX"].into_iter().filter_map(var);
-    let prefixes = active.chain(launcher_prefixes(launcher));
-    prefixes.into_iter().find_map(|p| prefix_python(&p, cmd)).or_else(|| resolve_program(Path::new(if cfg!(windows) { "python.exe" } else { cmd })))
+    let cands = if cfg!(windows) { ["Scripts/python.exe", "python.exe"] }
+    else if cmd == "python3" { ["bin/python3", "bin/python"] }
+    else { ["bin/python", "bin/python3"] };
+    env_prefixes(launcher).into_iter().flat_map(|p| cands.into_iter().map(move |rel| p.join(rel))).find(|p| p.is_file())
+        .or_else(|| resolve_program(Path::new(if cfg!(windows) { "python.exe" } else { cmd })))
 }
 
 fn owned_by_current_user(p: &Path) -> bool {

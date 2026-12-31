@@ -55,16 +55,14 @@ def child_loop(loop_factory):
         thread.join()
 
 
-class _IOPub:
-    def send(self, msg_type, parent=None, content=None, metadata=None, ident=None, buffers=None, **kwargs):
-        sink = _current.get() or _kernel
-        if sink is not None: sink.publish(msg_type, content or kwargs, metadata or {}, ident, buffers or [])
-
-
 class NativeKernel:
-    def __init__(self, target): self.target,self.iopub = target,_IOPub()
+    def __init__(self, target): self.target = target
     def subshell(self): return subshell()
     def sidecar(self): return sidecar()
+
+    def publish(self, msg_type, content, *, metadata=None, ident=None, buffers=None):
+        sink = _current.get() or _kernel
+        if sink is not None: sink.publish(msg_type, content, metadata or {}, ident, buffers or [])
 
     def stream(self, name, text):
         sink = _current.get()

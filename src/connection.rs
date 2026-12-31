@@ -40,6 +40,13 @@ impl ConnectionInfo {
         }
         Ok(if self.ip.contains(':') && !self.ip.starts_with('[') { format!("[{}]:{port}", self.ip) } else { format!("{}:{port}", self.ip) })
     }
+
+    pub(crate) fn connect_reply(&self) -> serde_json::Value {
+        serde_json::json!({
+            "shell_port": self.shell_port, "iopub_port": self.iopub_port, "stdin_port": self.stdin_port,
+            "control_port": self.control_port, "hb_port": self.hb_port,
+        })
+    }
 }
 
 fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {

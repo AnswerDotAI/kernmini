@@ -2,7 +2,7 @@ use crate::{Error, ErrorKind, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
 use mpsc::UnboundedSender;
-use serde::Deserialize;
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,8 +28,7 @@ pub struct InspectRequest { pub code: String, pub cursor_pos: u64, pub detail_le
 #[derive(Clone, Debug)]
 pub struct LanguageMessage { pub msg_type: String, pub content: Value, pub buffers: Vec<Vec<u8>> }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(from = "Value")]
+#[derive(Clone, Debug, Serialize)]
 pub struct LanguageError { pub ename: String, pub evalue: String, pub traceback: Vec<String> }
 
 impl LanguageError {
@@ -37,17 +36,7 @@ impl LanguageError {
     pub fn new(ename: impl Into<String>, evalue: impl ToString) -> Self { Self { ename: ename.into(), evalue: evalue.to_string(), traceback: vec![] } }
 }
 
-/// Fields that are missing, null or of another type take a default.
-impl From<Value> for LanguageError {
-    fn from(error: Value) -> Self {
-        let traceback = error["traceback"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
-        Self { traceback, ..Self::new(error["ename"].as_str().unwrap_or("Error"), error["evalue"].as_str().unwrap_or("")) }
-    }
-}
-
-/// Fields missing from serialized data take their defaults.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Debug)]
 pub struct ExecuteOutcome {
     pub result: Option<Value>, pub result_metadata: Value, pub error: Option<LanguageError>, pub user_expressions: Value, pub payload: Value
 }
@@ -70,35 +59,44 @@ pub(crate) enum SessionCommand {
     Close { client_session: String, subshell_id: String, delete: bool, complete: SyncSender<Result<()>> },
 }
 
-pub type InterruptHandler = Arc<dyn Fn() -> Result<()> + Send + Sync>;
+type Handler = Arc<dyn Fn() -> Result<()> + Send + Sync>;
+
+#[derive(Default)]
+struct InterruptState { requested: AtomicBool, handler: Mutex<Option<Handler>>, changed: Notify }
 
 /// The interrupt requests for one execution. Every request calls the registered handler, not just the first.
 #[derive(Clone, Default)]
-pub struct ExecutionInterrupt { requested: Arc<AtomicBool>, handler: Arc<Mutex<Option<InterruptHandler>>>, changed: Arc<Notify> }
+pub struct ExecutionInterrupt(Arc<InterruptState>);
 
 impl ExecutionInterrupt {
     pub fn request(&self) -> Result<bool> {
         let (first, handler) = {
-            let handler = self.handler.lock().expect("execution interrupt lock poisoned");
-            (!self.requested.swap(true, Ordering::AcqRel), handler.clone())
+            let handler = self.0.handler.lock().expect("execution interrupt lock poisoned");
+            (!self.0.requested.swap(true, Ordering::AcqRel), handler.clone())
         };
-        self.changed.notify_waiters();
+        self.0.changed.notify_waiters();
         if let Some(handler) = handler { handler()? }
         Ok(first)
     }
 
-    pub fn requested(&self) -> bool { self.requested.load(Ordering::Acquire) }
+    pub fn requested(&self) -> bool { self.0.requested.load(Ordering::Acquire) }
 
-    pub(crate) async fn cancelled(&self) {
-        let notified = self.changed.notified();
+    pub(crate) async fn run_until_cancelled<T>(&self, task: impl Future<Output = Result<T>>) -> Result<T> {
+        let notified = self.0.changed.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        if !self.requested() { notified.await }
+        if self.requested() { return Err(Error::interrupted()); }
+        tokio::select! {
+            biased;
+            _ = notified => Err(Error::interrupted()),
+            result = task => result,
+        }
     }
 
-    pub fn set_handler(&self, handler: InterruptHandler) -> Result<()> {
+    pub fn set_handler(&self, handler: impl Fn() -> Result<()> + Send + Sync + 'static) -> Result<()> {
+        let handler: Handler = Arc::new(handler);
         let requested = {
-            let mut registered = self.handler.lock().expect("execution interrupt lock poisoned");
+            let mut registered = self.0.handler.lock().expect("execution interrupt lock poisoned");
             if registered.is_some() { return Err(Error::new(ErrorKind::InvalidInput, "execution interrupt handler already registered")); }
             *registered = Some(handler.clone());
             self.requested()
@@ -154,7 +152,7 @@ impl ExecutionContext {
 
     pub fn interrupted(&self) -> bool { self.interrupt.requested() }
 
-    pub fn set_interrupt_handler(&self, handler: InterruptHandler) -> Result<()> { self.interrupt.set_handler(handler) }
+    pub fn set_interrupt_handler(&self, handler: impl Fn() -> Result<()> + Send + Sync + 'static) -> Result<()> { self.interrupt.set_handler(handler) }
 
     pub(crate) async fn flush(&self) -> Result<()> {
         let (send, receive) = oneshot::channel();
