@@ -191,7 +191,7 @@ impl ExecutionSink {
         let Some(shell) = &self.shell else { return Ok(()) };
         lock(&shell.code).pending = false;
         let delivery = Arc::new(Delivery { hook: shell.target.bind(py).hasattr("interrupt")?, task, shell: shell.clone() });
-        self.context.set_interrupt_handler(Arc::new(move || delivery.request())).map_err(py_error)
+        self.context.set_interrupt_handler(move || delivery.request()).map_err(py_error)
     }
 
     /// `kernmini.user_code()` returns the current execution's sink. An interrupt that arrived before the block raises `KeyboardInterrupt` as it starts.
@@ -292,6 +292,22 @@ impl Language for PyLanguage {
     }
 }
 
+fn parse_execute_outcome(value: Value) -> Result<ExecuteOutcome> {
+    let Value::Object(mut map) = value else { return Err(Error::new(ErrorKind::Protocol, "execute must return a mapping")) };
+    let error = match map.remove("error") {
+        None | Some(Value::Null) => None,
+        Some(error @ Value::Object(_)) => {
+            let traceback = error["traceback"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+            Some(LanguageError { traceback, ..LanguageError::new(error["ename"].as_str().unwrap_or("Error"), error["evalue"].as_str().unwrap_or("")) })
+        }
+        Some(_) => return Err(Error::new(ErrorKind::Protocol, "execute error must be a mapping or null")),
+    };
+    let defaults = ExecuteOutcome::default();
+    let mut take = |key| map.remove(key).filter(|v| !v.is_null());
+    Ok(ExecuteOutcome { result: take("result"), error, result_metadata: take("result_metadata").unwrap_or(defaults.result_metadata),
+        user_expressions: take("user_expressions").unwrap_or(defaults.user_expressions), payload: take("payload").unwrap_or(defaults.payload) })
+}
+
 #[async_trait]
 impl LanguageSession for PyShell {
     async fn kernel_info(&self) -> Result<KernelInfo> {
@@ -331,7 +347,7 @@ impl LanguageSession for PyShell {
             result => py_to_json(py, result?.bind(py)).map(Some),
         }).await?.ok_or_else(|| Error::new(ErrorKind::Interrupted, "execution interrupted"))?;
 
-        let mut outcome: ExecuteOutcome = serde_json::from_value(value)?;
+        let mut outcome = parse_execute_outcome(value)?;
         if interrupted && outcome.error.as_ref().is_some_and(|error| error.ename == "CancelledError") {
             outcome.error = Some(LanguageError::new("KeyboardInterrupt", ""));
         }

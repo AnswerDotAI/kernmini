@@ -65,10 +65,10 @@ A Python shell provides:
 
 The adapter uses optional capabilities when present:
 
-- `bind_kernel(kernel)` provides the kernel proxy with `stream(name, text)`, `request_input(prompt, password=False)`, `iopub.send(msg_type, content=..., metadata=..., ident=..., buffers=...)`, `current_metadata()`, `current_parent()` / `get_parent()`, `subshell()`, `sidecar()`, and `comm_manager` (forwarded from the shell).
+- `bind_kernel(kernel)` provides the kernel proxy with `stream(name, text)`, `request_input(prompt, password=False)`, `publish(msg_type, content, metadata=..., ident=..., buffers=...)`, `current_metadata()`, `current_parent()` / `get_parent()`, `subshell()`, `sidecar()`, and `comm_manager` (forwarded from the shell).
 - `output_context()` wraps output from comm handlers.
 - `complete` and `inspect` run on Tokio blocking workers so they can answer while a cell occupies the session's event loop. Use synchronous handlers for this. If a handler returns an awaitable, kernmini awaits it on the session loop. `is_complete` and `history` run on that loop. Omitted services use the same default replies as Rust sessions.
-- `debug_request` provides language-specific DAP integration; shells publish live DAP events through `kernel.iopub.send("debug_event", content=event)` and may use `kernmini._native.DapClient` as the shared transport.
+- `debug_request` provides language-specific DAP integration; shells publish live DAP events through `kernel.publish("debug_event", event)` and may use `kernmini._native.DapClient` as the shared transport.
 - `comm_info` and `message` provide the language's comm manager and incoming comm dispatch. Both may be synchronous or awaitable. Kernmini knows nothing about IPython or ipymini comm objects.
 - `interrupt()` is a synchronous native-language interrupt hook, called on a thread of its own instead of cancelling Python execution. It must be thread-safe and return promptly; it should signal the interpreter, not queue behind its execution.
 - `shutdown()` runs on the shell's owning loop before that loop stops. It may be synchronous or awaitable.

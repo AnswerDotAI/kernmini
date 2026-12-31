@@ -89,6 +89,9 @@ fn symlinked_venv_launcher_preserves_venv_kernelspecs_and_python() {
 
     // Active VIRTUAL_ENV beats both the launcher prefix and the kernelspec's own prefix, while explicit paths stay untouched.
     unsafe { std::env::set_var("VIRTUAL_ENV", &active_venv); }
+    let dirs = kernelspec_dirs(Some(&launcher));
+    let pos = |p: &PathBuf| dirs.iter().position(|d| d == &p.join("share").join("jupyter").join("kernels")).unwrap();
+    assert!(pos(&active_venv) < pos(&venv));
     assert_eq!(spec.argv(Some(&launcher))[0], active_python.to_string_lossy());
     assert_eq!(specs.get(&explicit_name).unwrap().argv(Some(&launcher))[0], explicit_py.to_string_lossy());
 }

@@ -3,45 +3,57 @@ use mpsc::UnboundedSender;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpStream, ToSocketAddrs};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::AbortHandle;
 use tokio::time;
 
-type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>;
+type Pending = HashMap<u64, oneshot::Sender<Result<Value>>>;
+struct DapState(Mutex<Result<(Pending, Vec<AbortHandle>)>>);
 
-struct DapInner { outgoing: mpsc::Sender<Vec<u8>>, pending: Pending, close: watch::Sender<Option<Error>>, next_seq: AtomicU64 }
+impl DapState {
+    fn lock(&self) -> MutexGuard<'_, Result<(Pending, Vec<AbortHandle>)>> { self.0.lock().expect("DAP state lock poisoned") }
 
-impl Drop for DapInner { fn drop(&mut self) { fail_pending(&self.pending, &self.close, Error::closed("DAP client")); } }
+    fn fail(&self, error: Error) {
+        let mut state = self.lock();
+        if state.is_err() { return; }
+        let Ok((pending, tasks)) = std::mem::replace(&mut *state, Err(error.clone())) else { return };
+        drop(state);
+        for (_, complete) in pending { let _ = complete.send(Err(error.clone())); }
+        for handle in tasks { handle.abort(); }
+    }
+}
+
+struct DapInner { outgoing: mpsc::Sender<Vec<u8>>, state: Arc<DapState>, next_seq: AtomicU64 }
+
+impl Drop for DapInner { fn drop(&mut self) { self.state.fail(Error::closed("DAP client")); } }
 
 #[derive(Clone)]
 pub struct DapClient { inner: Arc<DapInner> }
 
-pub struct DapRequest { seq: u64, result: oneshot::Receiver<Result<Value>>, pending: Pending }
+pub struct DapRequest { seq: u64, result: oneshot::Receiver<Result<Value>>, state: Arc<DapState> }
 
 impl DapClient {
     pub async fn connect(address: impl ToSocketAddrs) -> Result<(Self, mpsc::UnboundedReceiver<Value>)> {
-        let stream = TcpStream::connect(address).await?;
-        let (reader, writer) = stream.into_split();
-        let (outgoing, outgoing_rx) = mpsc::channel(64);
+        let (reader, writer) = TcpStream::connect(address).await?.into_split();
+        let (outgoing, mut outgoing_rx) = mpsc::channel(64);
         let (events, event_rx) = mpsc::unbounded_channel();
-        let (close, close_rx) = watch::channel(None);
-        let pending = Pending::default();
-        let inner = Arc::new(DapInner { outgoing, pending: pending.clone(), close: close.clone(), next_seq: AtomicU64::new(1) });
-
-        let writer_pending = pending.clone();
-        let writer_close = close.clone();
-        tokio::spawn(async move {
-            let error = write_messages(writer, outgoing_rx, close_rx).await.err().unwrap_or_else(|| Error::closed("DAP writer"));
-            fail_pending(&writer_pending, &writer_close, error);
-        });
-        tokio::spawn(async move {
-            let error = read_messages(reader, pending.clone(), events, close.subscribe()).await.err().unwrap_or_else(|| Error::closed("DAP reader"));
-            fail_pending(&pending, &close, error);
-        });
-        Ok((Self { inner }, event_rx))
+        let state = Arc::new(DapState(Mutex::new(Ok((HashMap::new(), Vec::new())))));
+        let (w_state, r_state) = (state.clone(), state.clone());
+        let tasks = [
+            tokio::spawn(async move {
+                let err = write_messages(writer, &mut outgoing_rx).await.err().unwrap_or_else(|| Error::closed("DAP writer"));
+                w_state.fail(err);
+            }).abort_handle(), tokio::spawn(async move {
+                let err = read_messages(reader, &r_state, events).await.err().unwrap_or_else(|| Error::closed("DAP reader"));
+                r_state.fail(err);
+            }).abort_handle(),
+        ];
+        match &mut *state.lock() { Ok((_, t)) => t.extend(tasks), Err(_) => tasks.iter().for_each(AbortHandle::abort) }
+        Ok((Self { inner: Arc::new(DapInner { outgoing, state, next_seq: AtomicU64::new(1) }) }, event_rx))
     }
 
     fn request_sequence(&self, request: &mut Value) -> Result<u64> {
@@ -57,24 +69,23 @@ impl DapClient {
     }
 
     pub async fn send(&self, mut request: Value) -> Result<DapRequest> {
-        if let Some(error) = self.inner.close.borrow().as_ref() { return Err(error.clone()); }
         let seq = self.request_sequence(&mut request)?;
         let frame = encode_message(&request)?;
         let (complete, result) = oneshot::channel();
         {
-            let mut pending = self.inner.pending.lock().expect("DAP pending lock poisoned");
+            let mut state = self.inner.state.lock();
+            let (pending, _) = state.as_mut().map_err(|e| e.clone())?;
             if pending.contains_key(&seq) { return Err(Error::new(ErrorKind::InvalidInput, format!("DAP request {seq} is already pending"))); }
             pending.insert(seq, complete);
         }
-        let request = DapRequest { seq, result, pending: self.inner.pending.clone() };
-        if let Some(error) = self.inner.close.borrow().as_ref() { return Err(error.clone()); }
-        self.inner.outgoing.send(frame).await.map_err(|_| self.inner.close.borrow().clone().unwrap_or_else(|| Error::closed("DAP connection")))?;
+        let request = DapRequest { seq, result, state: self.inner.state.clone() };
+        self.inner.outgoing.send(frame).await.map_err(|_| self.inner.state.lock().as_ref().err().cloned().unwrap_or_else(|| Error::closed("DAP connection")))?;
         Ok(request)
     }
 
     pub async fn request(&self, request: Value, timeout: Duration) -> Result<Value> { self.send(request).await?.wait(timeout).await }
 
-    pub fn close(&self) { fail_pending(&self.inner.pending, &self.inner.close, Error::closed("DAP client")); }
+    pub fn close(&self) { self.inner.state.fail(Error::closed("DAP client")); }
 }
 
 fn encode_message(message: &Value) -> Result<Vec<u8>> {
@@ -98,30 +109,13 @@ impl DapRequest {
 impl Drop for DapRequest {
     fn drop(&mut self) {
         self.result.close();
-        let mut pending = self.pending.lock().expect("DAP pending lock poisoned");
-        if pending.get(&self.seq).is_some_and(oneshot::Sender::is_closed) { pending.remove(&self.seq); }
+        if let Ok((pending, _)) = &mut *self.state.lock() && pending.get(&self.seq).is_some_and(oneshot::Sender::is_closed) { pending.remove(&self.seq); }
     }
 }
 
-fn fail_pending(pending: &Pending, close: &watch::Sender<Option<Error>>, error: Error) {
-    close.send_if_modified(|reason| { if reason.is_some() { false } else { *reason = Some(error); true } });
-    let error = close.borrow().as_ref().unwrap().clone();
-    for (_, complete) in pending.lock().expect("DAP pending lock poisoned").drain() { let _ = complete.send(Err(error.clone())); }
-}
-
-async fn write_messages(mut writer: impl AsyncWrite + Unpin, mut outgoing: mpsc::Receiver<Vec<u8>>, mut close: watch::Receiver<Option<Error>>) -> Result<()> {
-    loop {
-        if close.borrow().is_some() { return Ok(()); }
-        tokio::select! {
-            changed = close.changed() => {
-                if changed.is_err() || close.borrow().is_some() { return Ok(()) }
-            }
-            frame = outgoing.recv() => match frame {
-                Some(frame) => writer.write_all(&frame).await?,
-                None => return Ok(()),
-            }
-        }
-    }
+async fn write_messages(mut writer: impl AsyncWrite + Unpin, outgoing: &mut mpsc::Receiver<Vec<u8>>) -> Result<()> {
+    while let Some(frame) = outgoing.recv().await { writer.write_all(&frame).await?; }
+    Ok(())
 }
 
 async fn read_message(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Value> {
@@ -141,21 +135,13 @@ async fn read_message(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Value>
     serde_json::from_slice(&payload).map_err(|error| Error::new(ErrorKind::Protocol, "invalid DAP JSON").caused_by(error))
 }
 
-async fn read_messages(
-    reader: impl AsyncRead + Unpin, pending: Pending, events: UnboundedSender<Value>, mut close: watch::Receiver<Option<Error>>) -> Result<()> {
+async fn read_messages(reader: impl AsyncRead + Unpin, state: &DapState, events: UnboundedSender<Value>) -> Result<()> {
     let mut reader = BufReader::new(reader);
     loop {
-        if close.borrow().is_some() { return Ok(()); }
-        let message = tokio::select! {
-            changed = close.changed() => {
-                if changed.is_err() || close.borrow().is_some() { return Ok(()) }
-                continue
-            }
-            message = read_message(&mut reader) => message?,
-        };
+        let message = read_message(&mut reader).await?;
         if message.get("type").and_then(Value::as_str) == Some("event") {
             let _ = events.send(message);
         } else if let Some(seq) = message.get("request_seq").and_then(Value::as_u64)
-            && let Some(complete) = pending.lock().expect("DAP pending lock poisoned").remove(&seq) { let _ = complete.send(Ok(message)); }
+            && let Some(complete) = state.lock().as_mut().ok().and_then(|(p, _)| p.remove(&seq)) { let _ = complete.send(Ok(message)); }
     }
 }
