@@ -4,7 +4,7 @@ use kernmini::{
     LanguageError, LanguageEvent, LanguageMessage, LanguageSession, Result, reply_defaults,
 };
 use pyo3::exceptions::asyncio::CancelledError;
-use pyo3::exceptions::{PyKeyboardInterrupt, PyOSError, PyRuntimeError, PyTimeoutError, PyValueError};
+use pyo3::exceptions::{PyKeyboardInterrupt, PyOSError, PyRuntimeError, PyTimeoutError, PyTypeError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBytes, PyDict, PyList, PyString, PyTuple};
@@ -465,21 +465,19 @@ fn run_kernel<'py>(
 
 /// Write a kernel.json for `argv` (which must include '{connection_file}') and install it; returns the destination.
 #[pyfunction]
-#[pyo3(signature = (name, argv, display_name, language, user=true, prefix=None, **spec_kw))]
-#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (name, argv, display_name, language, prefix=None, **spec_kw))]
 fn install_kernelspec(
-    py: Python<'_>, name: &str, argv: Vec<String>, display_name: &str, language: &str, user: bool, prefix: Option<PathBuf>, spec_kw: Option<&Bound<'_, PyDict>>
+    py: Python<'_>, name: &str, argv: Vec<String>, display_name: &str, language: &str, prefix: Option<PathBuf>, spec_kw: Option<&Bound<'_, PyDict>>
 ) -> PyResult<PathBuf> {
-    let _ = user; // Kept for compatibility: installs go under `prefix`, or else to the user data directory.
+    if let Some(kw) = spec_kw && kw.contains("user")? { return Err(PyTypeError::new_err("install_kernelspec() got an unexpected keyword argument 'user'")); }
     let extra = match spec_kw.map(|kw| py_to_json(py, kw.as_any())).transpose()? { Some(Value::Object(map)) => map, _ => serde_json::Map::new() };
     kernmini::install_kernelspec(name, &argv, display_name, language, extra, prefix.as_deref()).map_err(py_error)
 }
 
 /// Copy an existing kernelspec directory (kernel.json plus any assets) into place; returns the destination.
 #[pyfunction]
-#[pyo3(signature = (src_dir, name, user=true, prefix=None))]
-fn install_kernelspec_dir(src_dir: PathBuf, name: &str, user: bool, prefix: Option<PathBuf>) -> PyResult<PathBuf> {
-    let _ = user; // Kept for compatibility: installs go under `prefix`, or else to the user data directory.
+#[pyo3(signature = (src_dir, name, prefix=None))]
+fn install_kernelspec_dir(src_dir: PathBuf, name: &str, prefix: Option<PathBuf>) -> PyResult<PathBuf> {
     kernmini::install_kernelspec_dir(&src_dir, name, prefix.as_deref()).map_err(py_error)
 }
 #[pymodule]

@@ -50,7 +50,7 @@ Kernel developers choose the Jupyter interrupt mechanism in their kernelspec. Se
 
 `DapClient` is independent of the kernel engine and reusable by any language adapter. It owns DAP's `Content-Length` TCP framing, sequence allocation, pending responses, timeouts, asynchronous events, and connection teardown. The language adapter owns debugger startup and language-specific request handling.
 
-`install_kernelspec` writes a `kernel.json`. `install_kernelspec_dir` copies a kernelspec directory. Both replace any kernelspec of the same name in `share/jupyter/kernels` under a prefix, or else in the user Jupyter data directory. `JUPYTER_DATA_DIR` overrides the user directory. The Python functions of the same names wrap them. Their `user` parameter is accepted and ignored.
+`install_kernelspec` writes a `kernel.json`. `install_kernelspec_dir` copies a kernelspec directory. Both replace any kernelspec of the same name in `share/jupyter/kernels` under a prefix, or else in the user Jupyter data directory. `JUPYTER_DATA_DIR` overrides the user directory. The Python functions of the same names wrap them.
 
 ## Python adapter
 
